@@ -1,0 +1,2496 @@
+diff --git a/drivers/mmc/core/Kconfig b/drivers/mmc/core/Kconfig
+index 14d2ecbb04d33a1af002f91ee830f669ce100e51..f879abaf9c513ac2ce2fc1620a22bba23f1eba8b 100644
+--- a/drivers/mmc/core/Kconfig
++++ b/drivers/mmc/core/Kconfig
+@@ -91,3 +91,28 @@ config MMC_CRYPTO
+ 	  Enabling this makes it possible for the kernel to use the crypto
+ 	  capabilities of the MMC device (if present) to perform crypto
+ 	  operations on data being transferred to/from the device.
++
++config KK_EMMC_YAZMA
++	bool "Kara Kutu G46: eMMC yazma penceresi (iki katman, varsayilan KAPALI)"
++	depends on MMC_BLOCK
++	default n
++	help
++	  Kati moddaki eMMC'ye yalniz DT "karakutu,yazma-araligi" ile tanimli,
++	  acilista GPT ve EXT_CSD ile capraz dogrulanmis TEK bir LBA penceresine
++	  yazma (CMD24/CMD25) izni. Iki bagimsiz katman: blok katmani
++	  (mmc_blk_mq_issue_rq) ve mmc core komut filtresi. Pencere yalniz
++	  /sys/block/mmcblkN/kk_yazma'ya "ac" yazilinca acilir; "kapat" geri
++	  donussuzdur. Boot/RPMB/GP erisimi, discard/trim/erase, guvenilir
++	  yazma/FUA, veri etiketi ve onbellek her durumda kapali.
++	  DT'de pencere yoksa davranis bu secenek kapaliymis gibidir.
++
++config KK_EMMC_YAZMA_SINAMA
++	bool "Kara Kutu G46: eMMC yazma penceresi QEMU sinamasi (CIHAZDA ASLA)"
++	depends on KK_EMMC_YAZMA
++	default n
++	help
++	  Yalniz QEMU (sdhci-pci + sd-card) sinamasi: SD host'ta da DT penceresi
++	  okunur (PCI cocuk dugumu), SD kart kabul edilir, SD'ye sahte
++	  "onbelleksiz, bolumsuz" EXT_CSD verilir ve mmc_core.kk_sinama_atla
++	  ile katmanlardan biri atlanabilir. Cihaz derlemesinde kapali olmali;
++	  build.sh cihaz .config'inde bu sembolun bulunmadigini denetler.
+diff --git a/drivers/mmc/core/block.c b/drivers/mmc/core/block.c
+index 1b7b3fdb7c5c04afea823be4b0e919bea33f1679..b661d247d10fa108fcb804fcf3ffc5870d397ac9 100644
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -183,6 +183,28 @@ struct mmc_blk_data {
+ 	/* debugfs files (only in main mmc_blk_data) */
+ 	struct dentry *status_dentry;
+ 	struct dentry *ext_csd_dentry;
++
++#ifdef CONFIG_KK_EMMC_YAZMA
++	/* Kara Kutu (G46): yazma penceresi (yalnız katı host'un ana alan md'si).
++	 * hazir: GPT + DT + EXT_CSD doğrulandı (kapalı); acik: sysfs "ac"; kilit: "kapat" ya da remove. */
++	bool		kk_yaz_hazir;
++	bool		kk_yaz_acik;
++	bool		kk_yaz_kilit;
++	u64		kk_yaz_bas;
++	u64		kk_yaz_son;
++	const char	*kk_yaz_neden;
++	/* Kara Kutu (G53 A12): bdev yazma girişi kapısı; türe göre red sayaçları (KK_A12_*) ve son red nedeni */
++	atomic_t	kk_a12_red[KK_A12_TUR_SAYI];
++	const char	*kk_a12_son;
++	/* Kara Kutu (G59 E7): tüm-bölüm kipi ve çekirdek kaçak yazma bekçisi (jeton kovası; kk_kacak_adim) */
++	bool		kk_yaz_tum;
++	spinlock_t	kk_kacak_kilit;
++	u64		kk_kacak_seviye;	/* sektör x 3600 */
++	u64		kk_kacak_son_s;		/* son dolum anı (boottime sn) */
++	bool		kk_kacak_ilk;
++	u64		kk_kacak_toplam;	/* kovadan geçen yazma sektörü (bilgi) */
++	bool		kk_kacak_tetik;
++#endif
+ };
+ 
+ /* Device type for RPMB character devices */
+@@ -215,6 +237,491 @@ struct mmc_rpmb_data {
+ 
+ static DEFINE_MUTEX(open_lock);
+ 
++#ifdef CONFIG_KK_EMMC_YAZMA
++/* KK-G46-BIRIM-BASLA: bu işaretler arası saf C; birim testi (work/g46/emmc/birim) aynen derler */
++/*
++ * Kara Kutu (G46, G45 tasarımı): blok katmanı yazma kapısı. core.c kk_mmc_neden_kati'den BAĞIMSIZ ikinci denetim:
++ * istek sektörleri [pos, pos + say) açık pencereye tam sığmıyorsa istek karta hiç inmez.
++ * Silme ailesi (DISCARD, SECURE_ERASE, WRITE_ZEROES) ve tanınmayan her işlem katı host'ta her zaman red.
++ */
++struct kk_blk_pencere {
++	bool kati;	/* host katı modda */
++	bool ana;	/* md ana kullanıcı alanı (boot/RPMB/GP md'si değil) */
++	bool hazir;	/* kk_blk_pencere_dogrula geçti */
++	bool acik;	/* sysfs "ac" verildi, kilit yok */
++	u64 bas, son;	/* [bas, son) sektör */
++};
++
++static const char *kk_blk_istek_neden(const struct kk_blk_pencere *p, unsigned int op, u64 pos, u64 say)
++{
++	if (!p->kati)
++		return NULL;		/* katı olmayan host: bu katmanda karar yok (bugünkü davranış) */
++	switch (op) {
++	case REQ_OP_READ:
++	case REQ_OP_FLUSH:		/* önbellek kapalı: _mmc_flush_cache komut üretmez */
++	case REQ_OP_DRV_IN:
++	case REQ_OP_DRV_OUT:		/* katı modda ioctl kapalı; iç sürücü işlemlerinin komutları core'da */
++		return NULL;
++	case REQ_OP_WRITE:
++		if (!p->ana || !p->hazir || !p->acik)
++			return "pencere kapali";
++		if (!say || pos < p->bas || pos >= p->son || say > p->son - pos)
++			return "pencere disi";
++		return NULL;
++	default:			/* DISCARD, SECURE_ERASE, WRITE_ZEROES, ZONE_* ... */
++		return "silme/bilinmeyen islem";
++	}
++}
++
++#define KK_EXT_CSD_WR_REL_SET	167	/* JESD84-B51 WR_REL_SET; include/linux/mmc/mmc.h'de tanımlı değil */
++
++/*
++ * G49 (G48 bulgusu: hizasız/kısa pencere HAZIR oluyordu): pencere başı ve uzunluğu 8 sektörün (4 KiB) katı;
++ * uzunluk TAM olarak beklenen değer: DT "karakutu,yazma-azami" yoksa KK_EMMC_PENCERE_SEKTOR (2 097 152 = 1 GiB),
++ * varsa o değer. DT değeri yalnız daraltabilir: 0 < azami <= KK_EMMC_PENCERE_SEKTOR ve 8'in katı.
++ */
++#define KK_EMMC_PENCERE_SEKTOR	2097152u
++#define KK_EMMC_PENCERE_HIZA	8u
++
++/* GPT'den (kernel bölüm tablosu) bir bölüm ve DT'nin beklediği değerler */
++struct kk_bolum {
++	u32 no;
++	u64 bas, boy;
++	const char *ad, *uuid;
++};
++
++struct kk_beklenen {
++	const char *ad, *uuid;		/* "karakutu,yazma-bolum", "karakutu,yazma-partuuid" */
++	u32 no;				/* "karakutu,yazma-bolum-no" */
++	u64 bolum_bas, bolum_boy;	/* "karakutu,yazma-bolum-araligi" */
++	u64 pen_bas, pen_boy;		/* "karakutu,yazma-araligi" (core.c ile aynı özellik) */
++	u64 kart_sektor;		/* "karakutu,kart-sektor" */
++	u64 pen_azami;			/* G49: "karakutu,yazma-azami" (isteğe bağlı; 0 = yok -> KK_EMMC_PENCERE_SEKTOR) */
++	bool tum;			/* G59 E7: "karakutu,yazma-tum-bolum": pencere = userdata bölümünün TAMAMI */
++};
++
++/*
++ * G59 E7: tüm-bölüm kipi. Pencere 1 GiB sınırı yerine hedef bölümün tamamıdır; ama yalnız GPT'de adı "userdata"
++ * ve numarası 68 olan bölüm için. DT pencere = DT bölüm aralığı = GPT bölümü (üçü birebir aynı) değilse kapı kapalı kalır.
++ * Başka hiçbir bölüm için bu kip yoktur.
++ */
++#define KK_TUM_AD	"userdata"
++#define KK_TUM_NO	68u
++
++/*
++ * Pencere doğrulaması (açılışta bir kez; NULL = hazır). Hepsi şart:
++ *  DT tam ve taşmasız; pencere ⊆ beklenen bölüm; pencere ilk 34 sektörü içermez; core.c'nin DT'den ayrıca
++ *  okuduğu sınır birebir aynı; kart kapasitesi ve EXT_CSD SEC_COUNT beklenen; EXT_CSD (şimdi okunan):
++ *  PART_CONFIG erişimi kullanıcı alanı, CACHE_CTRL kapalı, WR_REL_SET kullanıcı alanı biti 1;
++ *  GPT'de bu adda TEK bölüm, numarası/başlangıcı/boyu/PARTUUID'i beklenen, kart içinde;
++ *  başka HİÇBİR bölüm pencereyle kesişmez (boyu 0 olan girdi bile pencere içindeyse red).
++ */
++static const char *kk_blk_pencere_dogrula(const struct kk_bolum *b, int n, const struct kk_beklenen *e,
++					  const u8 *ext_csd, u64 kapasite, u64 host_bas, u64 host_son,
++					  u64 *bas, u64 *son)
++{
++	const struct kk_bolum *h = NULL;
++	u64 pb = e->pen_bas, ps = e->pen_bas + e->pen_boy, bb = e->bolum_bas, bs = e->bolum_bas + e->bolum_boy;
++	int i;
++
++	if (!e->ad || !e->uuid || !e->ad[0] || !e->uuid[0] || !e->no || !e->pen_boy || !e->bolum_boy)
++		return "DT eksik";
++	if (ps < pb || bs < bb)
++		return "DT tasma";
++	/* G49: hiza + uzunluk (pencerenin kendisi; bölüm/GPT denetimlerinden önce) */
++	if (e->pen_azami > KK_EMMC_PENCERE_SEKTOR || (e->pen_azami % KK_EMMC_PENCERE_HIZA))
++		return "DT azami gecersiz";
++	if ((pb % KK_EMMC_PENCERE_HIZA) || (e->pen_boy % KK_EMMC_PENCERE_HIZA))
++		return "hiza8";
++	if (e->tum) {
++		/* G59 E7: pencere = bölümün tamamı ("userdata", 68); azami ile birlikte kullanılamaz */
++		if (e->pen_azami)
++			return "tum-bolum azami ile";
++		if (strcmp(e->ad, KK_TUM_AD) || e->no != KK_TUM_NO)
++			return "tum-bolum yalniz userdata/68";
++		if (pb != bb || e->pen_boy != e->bolum_boy)
++			return "tum-bolum: pencere bolumun tamami degil";
++	} else if (e->pen_boy != (e->pen_azami ? e->pen_azami : KK_EMMC_PENCERE_SEKTOR))
++		return "uzunluk";
++	if (pb < 34)
++		return "pencere GPT alaninda";
++	if (pb < bb || ps > bs)
++		return "pencere bolum disinda";
++	if (host_bas != pb || host_son != ps)
++		return "core siniri farkli";
++	if (kapasite != e->kart_sektor || get_unaligned_le32(&ext_csd[EXT_CSD_SEC_CNT]) != e->kart_sektor)
++		return "kart kapasitesi";
++	if (ext_csd[EXT_CSD_PART_CONFIG] & EXT_CSD_PART_CONFIG_ACC_MASK)
++		return "PART_CONFIG erisimi";
++	if (ext_csd[EXT_CSD_CACHE_CTRL] & 1)
++		return "CACHE_CTRL acik";
++	if (!(ext_csd[KK_EXT_CSD_WR_REL_SET] & 1))
++		return "WR_REL_SET kullanici alani";
++	for (i = 0; i < n; i++) {
++		if (!b[i].ad || strcmp(b[i].ad, e->ad))
++			continue;
++		if (h)
++			return "bolum adi birden fazla";
++		h = &b[i];
++	}
++	if (!h)
++		return "bolum yok";
++	if (h->no != e->no || h->bas != bb || h->boy != e->bolum_boy)
++		return "bolum yeri";
++	if (!h->uuid || strcasecmp(h->uuid, e->uuid))
++		return "PARTUUID";
++	if (bs > kapasite)
++		return "bolum kart disinda";
++	for (i = 0; i < n; i++) {
++		if (&b[i] == h)
++			continue;
++		if (b[i].bas < ps && pb < b[i].bas + b[i].boy)
++			return "baska bolumle kesisme";
++		if (!b[i].boy && b[i].bas >= pb && b[i].bas < ps)
++			return "baska bolumle kesisme";
++	}
++	*bas = pb;
++	*son = ps;
++	return NULL;
++}
++
++/*
++ * G46: "ac" kararı (saf). 0 = açılabilir. Durum makinesi yalnız daraltır:
++ * kilit (kapat/remove; md ya da host) -> -EPERM, hazır değil ya da host katı değil -> -ENODEV,
++ * iki katmanın sınırı farklı ya da boş -> -EINVAL.
++ */
++static int kk_blk_ac_karar(bool md_kilit, bool host_kilit, bool hazir, bool kati,
++			   u64 md_bas, u64 md_son, u64 host_bas, u64 host_son)
++{
++	if (md_kilit || host_kilit)
++		return -EPERM;
++	if (!hazir || !kati)
++		return -ENODEV;
++	if (md_bas != host_bas || md_son != host_son || md_son <= md_bas)
++		return -EINVAL;
++	return 0;
++}
++/* KK-G46-BIRIM-SON */
++
++/* KK-G59-E7-BIRIM-BASLA: bu işaretler arası saf C; birim testi (work/g59/e7/birim) aynen derler */
++/*
++ * G59 E7: çekirdek kaçak yazma bekçisi (jeton kovası; son çare). Hız kovasının (G58, kk-alan) yerine: tüm userdata
++ * penceresine inen YAZMA sektörleri (blok katmanı kapısından geçenler) sayılır.
++ *   seviye birimi: sektör x 3600 (hız sektör/saat; saniyede hiz birim dolar)
++ *   tavan = patlama x 3600; ilk çağrıda kova DOLU
++ *   istek bedeli say x 3600; seviye bedeli karşılamıyorsa KAÇAK (true): istek ücretlenmez, çağıran kapıyı kapatır.
++ * Çekirdek değerleri (KK_KACAK_*) kullanıcı alanı bekçisinden (kk-yazma-bekci: 1 GiB/sa, 8 GiB) BİLEREK gevşektir:
++ * kullanıcı alanı önce zarifçe (remount,ro) devreye girer; çekirdek yalnız onun yetişemediği ya da çalışmadığı durumda keser.
++ * Saat geri giderse (simdi < son_s) dolum yok, son_s değişmez; tavana yetecek süreden (tavan / hiz sn) uzun beklemede kova dolar.
++ */
++#define KK_KACAK_HIZ		3145728ull	/* sektör/saat = 1,5 GiB/sa */
++#ifdef CONFIG_KK_EMMC_YAZMA_SINAMA
++#define KK_KACAK_PATLAMA	1048576ull	/* YALNIZ QEMU sınaması (CONFIG_KK_EMMC_YAZMA_SINAMA; cihaz imajında kapalı): 512 MiB */
++#else
++#define KK_KACAK_PATLAMA	25165824ull	/* sektör = 12 GiB */
++#endif
++#define KK_KACAK_BIRIM		3600ull
++
++static bool kk_kacak_adim(u64 *seviye, u64 *son_s, bool *ilk, u64 simdi, u64 say, u64 hiz, u64 patlama)
++{
++	u64 tavan = patlama * KK_KACAK_BIRIM, dt;
++
++	if (!*ilk) {
++		*ilk = true;
++		*seviye = tavan;
++		*son_s = simdi;
++	}
++	if (simdi > *son_s) {
++		dt = simdi - *son_s;
++		if (!hiz)
++			;			/* dolum yok */
++		else if (dt > tavan / hiz)	/* tavana yetecek süre geçti (ve hiz * dt taşmaz) */
++			*seviye = tavan;
++		else
++			*seviye = min(tavan, *seviye + hiz * dt);
++		*son_s = simdi;
++	}
++	if (say > patlama || say * KK_KACAK_BIRIM > *seviye)
++		return true;
++	*seviye -= say * KK_KACAK_BIRIM;
++	return false;
++}
++/* KK-G59-E7-BIRIM-SON */
++
++/* KK-G53-A12-BIRIM-BASLA: bu işaretler arası saf C; birim testi (work/g53/a12/birim) aynen derler */
++/*
++ * Kara Kutu (G53 A12; TASARIM-E6-0 §7.3 kök çözüm): bdev yazma girişi kapısının kararı (saf). NULL = izin.
++ *  acik      : pencere hazır + açık + kilitsiz (blok katmanı kk_blk_istek_neden ile aynı durum)
++ *  bas, son  : pencere [bas, son), mutlak sektör (kk_blk_pencere_dogrula'nın değerleri)
++ *  bolum_bas : bdev'in diskteki başlangıcı (sektör; tüm disk 0)
++ *  pos, say  : bdev içi bayt aralığı [pos, pos + say)
++ *  gran      : sayfa önbelleği taneciği (bayt; 2'nin kuvveti, >= 512). Aralık bu taneciğe, bölüm başına göre DIŞA
++ *              yuvarlanır: tamponlu yazma bütün sayfayı/bloğu kirletir ve geri yazar.
++ * Kurallar: silme ailesi ve paylaşımlı yazılabilir mmap pencere tanımlı diskte her zaman red (blok ve core katmanıyla
++ * aynı karar); sıfır uzunluk izin (yazma üretmez); pencere kapalı red; her taşma red; yuvarlanmış mutlak aralık
++ * pencereye tam sığmıyorsa red.
++ */
++static const char *kk_a12_karar(bool acik, u64 bas, u64 son, unsigned int tur, u64 bolum_bas,
++				u64 pos, u64 say, u64 gran)
++{
++	u64 b0, b1, ofs;
++
++	if (tur == KK_A12_SIL)
++		return "silme";
++	if (tur == KK_A12_MMAP)
++		return "paylasimli yazilabilir mmap";
++	if (tur != KK_A12_YAZ && tur != KK_A12_SIFIR)
++		return "bilinmeyen tur";
++	if (!say)
++		return NULL;
++	if (!acik)
++		return "pencere kapali";
++	if (gran < 512 || (gran & (gran - 1)))
++		return "tanecik";
++	if (son <= bas || son > (U64_MAX >> 9) || bolum_bas > (U64_MAX >> 9))
++		return "pencere/bolum gecersiz";
++	if (say > U64_MAX - pos)
++		return "tasma";
++	b1 = pos + say;
++	if (b1 > U64_MAX - (gran - 1))
++		return "tasma";
++	b0 = pos & ~(gran - 1);
++	b1 = (b1 + gran - 1) & ~(gran - 1);
++	ofs = bolum_bas << 9;
++	if (b1 > U64_MAX - ofs)
++		return "tasma";
++	b0 += ofs;
++	b1 += ofs;
++	if (b0 < (bas << 9) || b1 > (son << 9))
++		return "pencere disi";
++	return NULL;
++}
++/* KK-G53-A12-BIRIM-SON */
++
++static DEFINE_MUTEX(kk_yaz_kilidi);
++
++/* G46: pencereyi kalıcı kapatır (bu açılışta bir daha açılmaz) ve diski salt okunur yapar */
++static void kk_blk_yazma_kapat(struct mmc_blk_data *md, const char *neden)
++{
++	struct mmc_host *host = md->queue.card->host;
++
++	mutex_lock(&kk_yaz_kilidi);
++	WRITE_ONCE(host->kk_yaz_kilit, true);
++	WRITE_ONCE(host->kk_yaz_acik, false);
++	WRITE_ONCE(md->kk_yaz_kilit, true);
++	WRITE_ONCE(md->kk_yaz_acik, false);
++	md->read_only = 1;
++	set_disk_ro(md->disk, 1);
++	mutex_unlock(&kk_yaz_kilidi);
++	pr_warn("%s: kk: yazma penceresi KAPALI, kilitli (%s)\n", md->disk->disk_name, neden);
++}
++
++/* G46: hedef bölüm dışındaki her bölüm salt okunur (kolaylık katmanı; asıl engel istek ve komut denetimi) */
++static void kk_blk_bolum_ro(struct mmc_blk_data *md)
++{
++	struct block_device *part;
++	unsigned long idx;
++
++	mutex_lock(&md->disk->open_mutex);
++	xa_for_each_start(&md->disk->part_tbl, idx, part, 1) {
++		if (part->bd_start_sect <= md->kk_yaz_bas &&
++		    md->kk_yaz_son <= part->bd_start_sect + bdev_nr_sectors(part))
++			continue;
++		bdev_set_flag(part, BD_READ_ONLY);
++	}
++	mutex_unlock(&md->disk->open_mutex);
++}
++
++/* G46: pencereyi açar. Yalnız hazırsa, kilit yoksa ve iki katmanın sınırı aynıysa (kk_blk_ac_karar). */
++static int kk_blk_yazma_ac(struct mmc_blk_data *md)
++{
++	struct mmc_host *host = md->queue.card->host;
++	int err;
++
++	mutex_lock(&kk_yaz_kilidi);
++	err = kk_blk_ac_karar(md->kk_yaz_kilit, READ_ONCE(host->kk_yaz_kilit), md->kk_yaz_hazir,
++			      kk_mmc_kati(host), md->kk_yaz_bas, md->kk_yaz_son,
++			      host->kk_yaz_bas, host->kk_yaz_son);
++	if (!err && !md->kk_yaz_acik) {
++		kk_blk_bolum_ro(md);
++		md->read_only = 0;
++		set_disk_ro(md->disk, 0);
++		WRITE_ONCE(md->kk_yaz_acik, true);
++		WRITE_ONCE(host->kk_yaz_acik, true);
++		pr_warn("%s: kk: yazma penceresi ACIK [%llu, %llu)\n", md->disk->disk_name,
++			md->kk_yaz_bas, md->kk_yaz_son);
++	}
++	mutex_unlock(&kk_yaz_kilidi);
++	return err;
++}
++
++/*
++ * G53 A12: gendisk->kk_yaz_kapi. block/fops.c (write_iter, fallocate, mmap) ve block/ioctl.c (BLKDISCARD,
++ * BLKSECDISCARD, BLKZEROOUT, uring discard) girişinde, veri sayfa önbelleğine girmeden / G/Ç üretilmeden çağrılır.
++ * Yalnız md alanlarını okur (kilit, açık, hazır, sınır; host bayrakları yalnız bunlarla birlikte değişir); uyumaz.
++ */
++static const char *const kk_a12_tur_ad[KK_A12_TUR_SAYI] = { "yaz", "sifir", "sil", "mmap" };
++
++static int kk_blk_bdev_kapi(struct block_device *bdev, u64 pos, u64 say, unsigned int tur)
++{
++	struct mmc_blk_data *md = bdev->bd_disk->private_data;
++	const char *neden;
++	bool acik;
++
++#ifdef CONFIG_KK_EMMC_YAZMA_SINAMA
++	if (kk_mmc_sinama_atla() == 1)	/* yalnız QEMU: blok tarafı (istek kapısı + A12) atlanır, core tek başına korur */
++		return 0;
++#endif
++	acik = READ_ONCE(md->kk_yaz_hazir) && READ_ONCE(md->kk_yaz_acik) && !READ_ONCE(md->kk_yaz_kilit);
++	neden = kk_a12_karar(acik, READ_ONCE(md->kk_yaz_bas), READ_ONCE(md->kk_yaz_son), tur, bdev->bd_start_sect,
++			     pos, say, max_t(u64, i_blocksize(bdev->bd_mapping->host), PAGE_SIZE));
++	if (!neden)
++		return 0;
++	if (tur >= KK_A12_TUR_SAYI)
++		tur = KK_A12_YAZ;
++	atomic_inc(&md->kk_a12_red[tur]);
++	WRITE_ONCE(md->kk_a12_son, neden);
++	pr_warn_ratelimited("%s: kk: a12 bdev yazma reddedildi: tur=%s %pg pos=%llu say=%llu (%s)\n",
++			    md->disk->disk_name, kk_a12_tur_ad[tur], bdev, pos, say, neden);
++	return -EPERM;
++}
++
++/* G53 A12: kapıyı kurar ve açılışta TEK satır yazar (pencere tanımlı ana alan diskinde, doğrulama sonucundan sonra) */
++/*
++ * G59 E7: kaçak yazma bekçisi (çekirdek, son çare). Yalnız tüm-bölüm kipinde, blok katmanı kapısından geçen
++ * YAZMA istekleri için. true = kaçak: kapı bu açılışta kalıcı kapanır (kk_yazma "kapat" ile aynı bayraklar; uyumaz).
++ * Geri dönüş yalnız reboot (kapı açılış başına bir kez açılır).
++ */
++static bool kk_blk_kacak(struct mmc_blk_data *md, u64 say)
++{
++	struct mmc_host *host = md->queue.card->host;
++	unsigned long fl;
++	bool k;
++
++	if (!md->kk_yaz_tum)
++		return false;
++	spin_lock_irqsave(&md->kk_kacak_kilit, fl);
++	k = md->kk_kacak_tetik ||
++	    kk_kacak_adim(&md->kk_kacak_seviye, &md->kk_kacak_son_s, &md->kk_kacak_ilk,
++			  ktime_get_boottime_seconds(), say, KK_KACAK_HIZ, KK_KACAK_PATLAMA);
++	if (k && !md->kk_kacak_tetik) {
++		md->kk_kacak_tetik = true;
++		WRITE_ONCE(host->kk_yaz_kilit, true);
++		WRITE_ONCE(host->kk_yaz_acik, false);
++		WRITE_ONCE(md->kk_yaz_kilit, true);
++		WRITE_ONCE(md->kk_yaz_acik, false);
++		pr_warn("%s: kk: KACAK YAZMA: kova bosaldi (hiz %llu sektor/sa, patlama %llu); pencere KAPALI, kilitli (reboot ile doner)\n",
++			md->disk->disk_name, KK_KACAK_HIZ, KK_KACAK_PATLAMA);
++	} else if (!k) {
++		md->kk_kacak_toplam += say;
++	}
++	spin_unlock_irqrestore(&md->kk_kacak_kilit, fl);
++	return k;
++}
++
++static void kk_blk_a12_kur(struct mmc_blk_data *md)
++{
++	WRITE_ONCE(md->disk->kk_yaz_kapi, kk_blk_bdev_kapi);
++	pr_warn("%s: kk: a12 bdev yazma kapisi denetim etkin [%llu, %llu) durum=%s\n", md->disk->disk_name,
++		md->kk_yaz_bas, md->kk_yaz_son, md->kk_yaz_hazir ? "hazir" : "yok");
++}
++
++/* G46: açılışta (mmc_blk_probe sonu) doğrulama; geçerse "hazır" (kapalı). Özellik yoksa sessiz, bugünkü davranış. */
++static void kk_blk_pencere_hazirla(struct mmc_card *card, struct mmc_blk_data *md)
++{
++	struct mmc_host *host = card->host;
++	struct device *dt = host->parent;
++	struct kk_beklenen e = {};
++	struct kk_bolum *b;
++	struct block_device *part;
++	unsigned long idx;
++	u32 v[2], no;
++	u8 *ext_csd = NULL;
++	int n = 0;
++
++	spin_lock_init(&md->kk_kacak_kilit);
++	md->kk_yaz_neden = "pencere yok";
++	/* QEMU sınama derlemesinde SD kart katı olmayan modda başlar (kk_kati=1 sonradan); pencere yine yalnız
++	 * katıyken açılır ve işler (kk_blk_yazma_ac, kk_mmc_neden_kati). Cihaz derlemesinde katılık şart. */
++	if ((!kk_mmc_kati(host) && !IS_ENABLED(CONFIG_KK_EMMC_YAZMA_SINAMA)) || !host->kk_yaz_son ||
++	    md->area_type != MMC_BLK_DATA_AREA_MAIN)
++		return;
++	md->kk_yaz_neden = "DT eksik";
++	if (device_property_read_string(dt, "karakutu,yazma-bolum", &e.ad) ||
++	    device_property_read_string(dt, "karakutu,yazma-partuuid", &e.uuid) ||
++	    device_property_read_u32(dt, "karakutu,yazma-bolum-no", &e.no) ||
++	    device_property_read_u32(dt, "karakutu,kart-sektor", &no))
++		goto log;
++	e.kart_sektor = no;
++	if (device_property_read_u32_array(dt, "karakutu,yazma-bolum-araligi", v, 2))
++		goto log;
++	e.bolum_bas = v[0];
++	e.bolum_boy = v[1];
++	if (device_property_read_u32_array(dt, "karakutu,yazma-araligi", v, 2))
++		goto log;
++	e.pen_bas = v[0];
++	e.pen_boy = v[1];
++	e.tum = device_property_read_bool(dt, "karakutu,yazma-tum-bolum");	/* G59 E7 */
++	/* G49: isteğe bağlı azami uzunluk; özellik varsa ama okunamıyorsa (biçim/boy) DT eksik sayılır */
++	if (device_property_present(dt, "karakutu,yazma-azami")) {
++		if (device_property_read_u32(dt, "karakutu,yazma-azami", &no) || !no)
++			goto log;
++		e.pen_azami = no;
++	}
++
++	md->kk_yaz_neden = "bellek";
++	b = kcalloc(DISK_MAX_PARTS, sizeof(*b), GFP_KERNEL);
++	if (!b)
++		goto log;
++	mmc_claim_host(host);
++	if (mmc_get_ext_csd(card, &ext_csd))
++		ext_csd = NULL;
++	mmc_release_host(host);
++#ifdef CONFIG_KK_EMMC_YAZMA_SINAMA
++	if (!ext_csd && mmc_card_sd(card)) {	/* yalnız QEMU: SD'de EXT_CSD yok; önbelleksiz, bölümsüz kart eşdeğeri */
++		ext_csd = kzalloc(512, GFP_KERNEL);
++		if (ext_csd) {
++			put_unaligned_le32((u32)get_capacity(md->disk), &ext_csd[EXT_CSD_SEC_CNT]);
++			ext_csd[KK_EXT_CSD_WR_REL_SET] = 1;
++		}
++	}
++#endif
++	md->kk_yaz_neden = "EXT_CSD okunamadi";
++	if (ext_csd) {
++		mutex_lock(&md->disk->open_mutex);
++		xa_for_each_start(&md->disk->part_tbl, idx, part, 1) {
++			if (n == DISK_MAX_PARTS)
++				break;
++			b[n].no = bdev_partno(part);
++			b[n].bas = part->bd_start_sect;
++			b[n].boy = bdev_nr_sectors(part);
++			b[n].ad = part->bd_meta_info ? (const char *)part->bd_meta_info->volname : NULL;
++			b[n].uuid = part->bd_meta_info ? part->bd_meta_info->uuid : NULL;
++			n++;
++		}
++		md->kk_yaz_neden = kk_blk_pencere_dogrula(b, n, &e, ext_csd, get_capacity(md->disk),
++							  host->kk_yaz_bas, host->kk_yaz_son,
++							  &md->kk_yaz_bas, &md->kk_yaz_son);
++		mutex_unlock(&md->disk->open_mutex);
++	}
++	kfree(ext_csd);
++	kfree(b);
++	if (!md->kk_yaz_neden) {
++		md->kk_yaz_hazir = true;
++		md->kk_yaz_tum = e.tum;
++		pr_warn("%s: kk: yazma penceresi HAZIR (kapali) [%llu, %llu) bolum=%s no=%u kip=%s\n",
++			md->disk->disk_name, md->kk_yaz_bas, md->kk_yaz_son, e.ad, e.no,
++			e.tum ? "tum-bolum" : "pencere");
++		kk_blk_a12_kur(md);	/* G53 A12 */
++		return;
++	}
++log:
++	pr_warn("%s: kk: yazma penceresi YOK (%s); disk salt okunur kalir\n", md->disk->disk_name,
++		md->kk_yaz_neden);
++	kk_blk_a12_kur(md);	/* G53 A12: pencere DT'de tanımlı ama hazır değil -> her yazma "pencere kapali" */
++}
++#endif /* CONFIG_KK_EMMC_YAZMA */
++
+ module_param(perdev_minors, int, 0444);
+ MODULE_PARM_DESC(perdev_minors, "Minors numbers to allocate per device");
+ 
+@@ -371,9 +878,87 @@ static ssize_t force_ro_store(struct device *dev, struct device_attribute *attr,
+ 
+ static DEVICE_ATTR(force_ro, 0644, force_ro_show, force_ro_store);
+ 
++#ifdef CONFIG_KK_EMMC_YAZMA
++/* Kara Kutu (G46): /sys/block/mmcblkN/kk_yazma (0600; yalnız pencere tanımlı ana alan diskinde görünür). Okuma: durum. Yazma: "ac" ya da "kapat" (geri dönüşsüz). */
++static ssize_t kk_yazma_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct mmc_blk_data *md = mmc_blk_get(dev_to_disk(dev));
++	ssize_t ret;
++
++	ret = sysfs_emit(buf, "durum=%s bas=%llu son=%llu neden=%s\n",
++			 md->kk_yaz_kilit ? "kilitli" : md->kk_yaz_acik ? "acik" :
++			 md->kk_yaz_hazir ? "hazir" : "yok",
++			 md->kk_yaz_bas, md->kk_yaz_son, md->kk_yaz_neden ? md->kk_yaz_neden : "-");
++	mmc_blk_put(md);
++	return ret;
++}
++
++static ssize_t kk_yazma_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct mmc_blk_data *md = mmc_blk_get(dev_to_disk(dev));
++	ssize_t ret = count;
++	int err;
++
++	if (sysfs_streq(buf, "kapat")) {
++		kk_blk_yazma_kapat(md, "sysfs");
++	} else if (sysfs_streq(buf, "ac")) {
++		err = kk_blk_yazma_ac(md);
++		if (err)
++			ret = err;
++	} else {
++		ret = -EINVAL;
++	}
++	mmc_blk_put(md);
++	return ret;
++}
++
++static DEVICE_ATTR(kk_yazma, 0600, kk_yazma_show, kk_yazma_store);
++
++/* G59 E7: /sys/block/mmcblkN/kk_kacak (0444; yalnız okur, yan etkisiz): kip, tetik, kova seviyesi (sektör), toplam */
++static ssize_t kk_kacak_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct mmc_blk_data *md = mmc_blk_get(dev_to_disk(dev));
++	unsigned long fl;
++	ssize_t ret;
++
++	spin_lock_irqsave(&md->kk_kacak_kilit, fl);
++	ret = sysfs_emit(buf, "kip=%s tetik=%d seviye=%llu hiz=%llu patlama=%llu toplam=%llu\n",
++			 md->kk_yaz_tum ? "tum-bolum" : "pencere", md->kk_kacak_tetik,
++			 md->kk_kacak_ilk ? md->kk_kacak_seviye / KK_KACAK_BIRIM : KK_KACAK_PATLAMA,
++			 KK_KACAK_HIZ, KK_KACAK_PATLAMA, md->kk_kacak_toplam);
++	spin_unlock_irqrestore(&md->kk_kacak_kilit, fl);
++	mmc_blk_put(md);
++	return ret;
++}
++static DEVICE_ATTR(kk_kacak, 0444, kk_kacak_show, NULL);
++
++/* Kara Kutu (G53 A12): /sys/block/mmcblkN/kk_a12 (0444; kk_yazma ile aynı görünürlük). Yalnız okur, yan etkisiz. */
++static ssize_t kk_a12_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct mmc_blk_data *md = mmc_blk_get(dev_to_disk(dev));
++	const char *son = READ_ONCE(md->kk_a12_son);
++	int y = atomic_read(&md->kk_a12_red[KK_A12_YAZ]), z = atomic_read(&md->kk_a12_red[KK_A12_SIFIR]);
++	int d = atomic_read(&md->kk_a12_red[KK_A12_SIL]), m = atomic_read(&md->kk_a12_red[KK_A12_MMAP]);
++	ssize_t ret;
++
++	ret = sysfs_emit(buf, "kapi=%s red=%d yaz=%d sifir=%d sil=%d mmap=%d son=%s\n",
++			 READ_ONCE(md->disk->kk_yaz_kapi) ? "etkin" : "yok", y + z + d + m, y, z, d, m, son ? son : "-");
++	mmc_blk_put(md);
++	return ret;
++}
++
++static DEVICE_ATTR(kk_a12, 0444, kk_a12_show, NULL);
++#endif
++
+ static struct attribute *mmc_disk_attrs[] = {
+ 	&dev_attr_force_ro.attr,
+ 	&dev_attr_ro_lock_until_next_power_on.attr,
++#ifdef CONFIG_KK_EMMC_YAZMA
++	&dev_attr_kk_yazma.attr,
++	&dev_attr_kk_kacak.attr,
++	&dev_attr_kk_a12.attr,
++#endif
+ 	NULL,
+ };
+ 
+@@ -392,6 +977,12 @@ static umode_t mmc_disk_attrs_is_visible(struct kobject *kobj,
+ 				EXT_CSD_BOOT_WP_B_PWR_WP_DIS))
+ 			mode |= S_IWUSR;
+ 	}
++#ifdef CONFIG_KK_EMMC_YAZMA
++	/* G46: pencere tanımsızsa (DT özelliği yok) sysfs bugünküyle aynı: kk_yazma hiç görünmez */
++	if ((a == &dev_attr_kk_yazma.attr || a == &dev_attr_kk_a12.attr || a == &dev_attr_kk_kacak.attr) &&	/* G53: kk_a12 aynı kuralla */
++	    (!md->queue.card->host->kk_yaz_son || md->area_type != MMC_BLK_DATA_AREA_MAIN))
++		mode = 0;
++#endif
+ 
+ 	mmc_blk_put(md);
+ 	return mode;
+@@ -712,6 +1303,13 @@ static int mmc_blk_ioctl_cmd(struct mmc_blk_data *md,
+ 	int err = 0, ioc_err = 0;
+ 	struct request *req;
+ 
++	/* Kara Kutu (G29): katı modda MMC_IOC_CMD (RPMB char aygıtı dahil) kapalı */
++	if (md->queue.card && kk_mmc_kati(md->queue.card->host)) {
++		pr_warn_ratelimited("%s: kk: mmc write blocked: MMC_IOC_CMD (kati mod)\n",
++				    md->disk->disk_name);
++		return -EPERM;
++	}
++
+ 	idata = mmc_blk_ioctl_copy_from_user(ic_ptr);
+ 	if (IS_ERR(idata))
+ 		return PTR_ERR(idata);
+@@ -764,6 +1362,13 @@ static int mmc_blk_ioctl_multi_cmd(struct mmc_blk_data *md,
+ 	unsigned int i, n;
+ 	struct request *req;
+ 
++	/* Kara Kutu (G29): katı modda MMC_IOC_MULTI_CMD (RPMB char aygıtı dahil) kapalı */
++	if (md->queue.card && kk_mmc_kati(md->queue.card->host)) {
++		pr_warn_ratelimited("%s: kk: mmc write blocked: MMC_IOC_MULTI_CMD (kati mod)\n",
++				    md->disk->disk_name);
++		return -EPERM;
++	}
++
+ 	if (copy_from_user(&num_of_cmds, &user->num_of_cmds,
+ 			   sizeof(num_of_cmds)))
+ 		return -EFAULT;
+@@ -1519,7 +2124,12 @@ static void mmc_blk_data_prep(struct mmc_queue *mq, struct mmc_queue_req *mqrq,
+ 	 * Data tag is used only during writing meta data to speed
+ 	 * up write and any subsequent read of this meta data
+ 	 */
++#ifdef CONFIG_KK_EMMC_YAZMA
++	do_data_tag = !kk_mmc_yaz_kisit(card->host) &&	/* G46: pencereli katı host'ta veri etiketi (b29) yok */
++		      card->ext_csd.data_tag_unit_size &&
++#else
+ 	do_data_tag = card->ext_csd.data_tag_unit_size &&
++#endif
+ 		      (req->cmd_flags & REQ_META) &&
+ 		      (rq_data_dir(req) == WRITE) &&
+ 		      ((brq->data.blocks * brq->data.blksz) >=
+@@ -2457,6 +3067,36 @@ enum mmc_issued mmc_blk_mq_issue_rq(struct mmc_queue *mq, struct request *req)
+ 	struct mmc_host *host = card->host;
+ 	int ret;
+ 
++#ifdef CONFIG_KK_EMMC_YAZMA
++	/* Kara Kutu (G46): blok katmanı yazma kapısı (core.c'den bağımsız). Pencere tanımsızsa devre dışı:
++	 * istekler bugünkü gibi core filtresine iner (yazma orada "kati: izinli degil"). */
++	if (kk_mmc_yaz_kisit(host)
++#ifdef CONFIG_KK_EMMC_YAZMA_SINAMA
++	    && kk_mmc_sinama_atla() != 1	/* yalnız QEMU: blok katmanı atlanır, core tek başına korur */
++#endif
++	    ) {
++		const struct kk_blk_pencere p = {
++			.kati = true,
++			.ana = md->area_type == MMC_BLK_DATA_AREA_MAIN && md->part_type == 0,
++			.hazir = READ_ONCE(md->kk_yaz_hazir),
++			.acik = READ_ONCE(md->kk_yaz_acik) && !READ_ONCE(md->kk_yaz_kilit) &&
++				!READ_ONCE(host->kk_yaz_kilit),
++			.bas = md->kk_yaz_bas,
++			.son = md->kk_yaz_son,
++		};
++		const char *neden = kk_blk_istek_neden(&p, req_op(req), blk_rq_pos(req), blk_rq_sectors(req));
++
++		if (!neden && req_op(req) == REQ_OP_WRITE && kk_blk_kacak(md, blk_rq_sectors(req)))
++			neden = "kacak yazma";
++		if (neden) {
++			pr_warn_ratelimited("%s: kk: blok yazma reddedildi: op=%u pos=%llu say=%u (%s)\n",
++					    md->disk->disk_name, req_op(req), (u64)blk_rq_pos(req),
++					    blk_rq_sectors(req), neden);
++			return MMC_REQ_FAILED_TO_START;
++		}
++	}
++#endif
++
+ 	ret = mmc_blk_part_switch(card, md->part_type);
+ 	if (ret)
+ 		return MMC_REQ_FAILED_TO_START;
+@@ -2522,8 +3162,8 @@ enum mmc_issued mmc_blk_mq_issue_rq(struct mmc_queue *mq, struct request *req)
+ 
+ static inline int mmc_blk_readonly(struct mmc_card *card)
+ {
+-	return mmc_card_readonly(card) ||
+-	       !(card->csd.cmdclass & CCC_BLOCK_WRITE);
++	/* Kara Kutu (G28): her mmc diski salt okunur (asıl engel core.c kk_mmc_filtre) */
++	return 1;
+ }
+ 
+ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
+@@ -2578,6 +3218,9 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
+ 	}
+ 
+ 	if (md->flags & MMC_BLK_CMD23 &&
++#ifdef CONFIG_KK_EMMC_YAZMA
++	    !kk_mmc_yaz_kisit(card->host) &&	/* G46: pencereli katı host'ta güvenilir yazma (b31) ve FUA yok */
++#endif
+ 	    ((card->ext_csd.rel_param & EXT_CSD_WR_REL_PARAM_EN) ||
+ 	     card->ext_csd.rel_sectors)) {
+ 		md->flags |= MMC_BLK_REL_WR;
+@@ -3306,6 +3949,10 @@ static int mmc_blk_probe(struct mmc_card *card)
+ 
+ 	mmc_blk_rpmb_add(card);
+ 
++#ifdef CONFIG_KK_EMMC_YAZMA
++	kk_blk_pencere_hazirla(card, md);	/* Kara Kutu (G46): hazırsa bile kapalı başlar */
++#endif
++
+ 	return 0;
+ 
+ out:
+@@ -3320,6 +3967,10 @@ static void mmc_blk_remove(struct mmc_card *card)
+ {
+ 	struct mmc_blk_data *md = dev_get_drvdata(&card->dev);
+ 
++#ifdef CONFIG_KK_EMMC_YAZMA
++	if (md->kk_yaz_hazir)
++		kk_blk_yazma_kapat(md, "remove");	/* Kara Kutu (G46) */
++#endif
+ 	mmc_blk_remove_debugfs(card, md);
+ 	mmc_blk_remove_parts(card, md);
+ 	pm_runtime_get_sync(&card->dev);
+diff --git a/drivers/mmc/core/core.c b/drivers/mmc/core/core.c
+index 25e1dcabc3fa501f33e1e4edebcccf31e1d1e9bb..5e5aee0a83513210e92be296afe6c522632d02ab 100644
+--- a/drivers/mmc/core/core.c
++++ b/drivers/mmc/core/core.c
+@@ -26,6 +26,7 @@
+ #include <linux/slab.h>
+ #include <linux/of.h>
+ #include <linux/overflow.h>
++#include <linux/property.h>	/* Kara Kutu G44: karakutu,sdio-yalniz */
+ 
+ #include <linux/mmc/card.h>
+ #include <linux/mmc/host.h>
+@@ -137,11 +138,33 @@ EXPORT_SYMBOL(mmc_command_done);
+  *	MMC drivers should call this function when they have completed
+  *	their processing of a request.
+  */
++/*
++ * Kara Kutu G79 Wi-Fi-2: SDIO-yalniz host'ta kart varken komut/veri CRC (-EILSEQ) ve zaman asimi (-ETIMEDOUT) sayaci.
++ * Kart tanima oncesi (CMD5/CMD8 zaman asimi normal) sayilmaz; ayar komutu (CMD19/21) sayilmaz. Salt okunur parametre.
++ */
++static unsigned int kk_sdio_crc, kk_sdio_zaman;
++module_param_named(kk_sdio_crc, kk_sdio_crc, uint, 0444);
++module_param_named(kk_sdio_zaman, kk_sdio_zaman, uint, 0444);
++
++static void kk_sdio_hata_say(struct mmc_host *host, struct mmc_request *mrq)
++{
++	int ce = mrq->cmd->error, de = mrq->data ? mrq->data->error : 0;
++
++	if (!host->kk_sdio || !host->card || mmc_op_tuning(mrq->cmd->opcode))
++		return;
++	if (ce == -EILSEQ || de == -EILSEQ)
++		WRITE_ONCE(kk_sdio_crc, kk_sdio_crc + 1);
++	else if (ce == -ETIMEDOUT || de == -ETIMEDOUT)
++		WRITE_ONCE(kk_sdio_zaman, kk_sdio_zaman + 1);
++}
++
+ void mmc_request_done(struct mmc_host *host, struct mmc_request *mrq)
+ {
+ 	struct mmc_command *cmd = mrq->cmd;
+ 	int err = cmd->error;
+ 
++	kk_sdio_hata_say(host, mrq);	/* G79 */
++
+ 	/* Flag re-tuning needed on CRC errors */
+ 	if (!mmc_op_tuning(cmd->opcode) &&
+ 	    !host->retune_crc_disable &&
+@@ -214,10 +237,459 @@ void mmc_request_done(struct mmc_host *host, struct mmc_request *mrq)
+ 
+ EXPORT_SYMBOL(mmc_request_done);
+ 
++/*
++ * Kara Kutu (G28): karta yazma kodla imkânsız. host->ops->request'e giden tek yol burası
++ * (ve CQE). Veri yazan, silen, yazma korumasını/kilidi değiştiren, CSD/CID programlayan ya da
++ * tanınmayan her komut karta gitmeden -EPERM ile biter ve kmsg'ye "kk: mmc write blocked" basılır.
++ * eMMC CMD6 (veri yok) yalnız __mmc_switch'in beyaz listesinden onaylı argümanla geçer.
++ */
++static const char *kk_mmc_neden_sd(struct mmc_host *host, struct mmc_request *mrq)
++{
++	struct mmc_command *cmd = mrq->cmd;
++	struct mmc_data *data = mrq->data;
++	u32 op = cmd->opcode, arg = cmd->arg;
++	bool app = host->kk_app_cmd;
++	/* G29: "no-sd"/"no-sdio" host (Kirin eMMC) katı modda: SD/SDIO'ya özgü hiçbir izin yok.
++	 * eMMC'de CMD55 sonrası komut üreticiye özgü "uygulama komutu"dur; veri taşıyan CMD6
++	 * kartta SWITCH olarak çalışır (G29 A.1 açıkları). */
++	bool sd = !(host->caps2 & MMC_CAP2_NO_SD);
++	bool sdio = !(host->caps2 & MMC_CAP2_NO_SDIO);
++
++	host->kk_app_cmd = false;
++	if (data && (data->flags & MMC_DATA_WRITE))
++		return "veri yazma";
++	if (mrq->sbc && (mrq->sbc->arg & (BIT(31) | BIT(30))))
++		return "CMD23 reliable-write/packed";
++	if (app) {	/* SD ACMD (yalnız SD host'ta; önceki CMD55 zaten SD şartıyla geçti) */
++		if (!sd)
++			return "ACMD (SD host degil)";
++		switch (op) {
++		case 6: case 13: case 22: case 23: case 41: case 42: case 51:
++			return NULL;
++		default:
++			return "ACMD";
++		}
++	}
++	switch (op) {
++	case 0:		/* yalnız GO_IDLE (arg 0); 0xF0F0F0F0 pre-idle, 0xFFFFFFFA boot: yasak */
++		return arg == 0 ? NULL : "CMD0 ozel arg";
++	case 6:
++		if (data) {	/* SD SWITCH_FUNC: SD host, 64 B okuma, arg[30:24] = 0 (SD biçimi) */
++			if (!sd)
++				return "CMD6 veri (SD host degil)";
++			if (!(data->flags & MMC_DATA_READ) || (arg & 0x7F000000))
++				return "CMD6 veri/bicim";
++			return NULL;
++		}
++		return (host->kk_switch_ok && host->kk_switch_arg == arg) ? NULL : "CMD6 onaysiz";
++	case 23:
++		return (arg & (BIT(31) | BIT(30))) ? "CMD23 reliable-write/packed" : NULL;
++	case 14: case 19:	/* bus test okuma / tuning: yalnız veri okuyorsa */
++		return (data && (data->flags & MMC_DATA_READ)) ? NULL : "CMD14/19 yazma";
++	case 52:	/* SDIO CMD52: yalnız SDIO host'ta ve okuma (bit31 = 0) */
++		return (sdio && !(arg & BIT(31))) ? NULL : "CMD52";
++	case 55:	/* APP_CMD: yalnız SD host'ta */
++		return sd ? NULL : "CMD55 (SD host degil)";
++	case 11:	/* SD voltaj geçişi: yalnız SD host'ta */
++		return sd ? NULL : "CMD11 (SD host degil)";
++	case 1: case 2: case 3: case 5: case 7: case 8: case 9: case 10:
++	case 12: case 13: case 16: case 17: case 18: case 21:
++		return NULL;
++	default:	/* 15 GO_INACTIVE, 24/25 yazma, 26 CID, 27 CSD, 28/29 WP, 35/36/38 erase, 42, 56 ... */
++		return "yazma/bilinmeyen komut";
++	}
++}
++
++/*
++ * Kara Kutu (G29 sertleştirme): katı mod. Host DT'de "no-sd" ise (mmc_start_host) ya da kart
++ * CMD1'e yanıt verip eMMC olarak tanındığı anda (mmc_attach_mmc) açılır ve hiç kapanmaz.
++ * mmc_core.kk_kati=1 parametresi tüm host'ları katı yapar (yalnız kısıtlar; QEMU sınaması için).
++ * Katı modda MMC_IOC_CMD / MMC_IOC_MULTI_CMD de kapalı (block.c).
++ */
++static bool kk_kati_hepsi;
++module_param_named(kk_kati, kk_kati_hepsi, bool, 0644);
++MODULE_PARM_DESC(kk_kati, "Kara Kutu: tum mmc host'lari kati modda (yalniz kisitlar)");
++
++void kk_mmc_kati_ac(struct mmc_host *host, const char *neden)
++{
++	if (host->kk_strict)
++		return;
++	host->kk_strict = true;
++	pr_warn("%s: kk: kati mod acik (%s)\n", mmc_hostname(host), neden);
++}
++
++bool kk_mmc_kati(struct mmc_host *host)
++{
++	return host->kk_strict || READ_ONCE(kk_kati_hepsi);
++}
++
++#ifdef CONFIG_KK_EMMC_YAZMA
++/*
++ * Kara Kutu (G46, G45 tasarımı): katı modda eMMC yazma penceresi (CONFIG_KK_EMMC_YAZMA).
++ * Pencere TANIMSIZSA (DT'de "karakutu,yazma-araligi" yok: kk_yaz_son == 0) CMD24/25 bugünkü gibi
++ * "kati: izinli degil" ile reddedilir (gerekçe metni dahil birebir). Tanımlıysa CMD24/CMD25 yalnız
++ * şunların HEPSİ varken geçer:
++ *  - pencere açık (block.c kk_blk_yazma_ac: GPT/DT/EXT_CSD doğrulaması + açık istek) ve kilitli değil;
++ *  - kart eMMC, sektör adresli, erişim kullanıcı alanı (PART_CONFIG[2:0] = 0: boot/RPMB/GP hiçbir koşulda);
++ *  - CQE kapalı; veri yalnız yazma, 512 B blok, REL_WR/DAT_TAG/FORCED_PRG bayrağı yok;
++ *  - CMD24: tek blok, sbc ve stop yok. CMD25: sbc varsa CMD23 arg = blok sayısı (bayrak biti yok:
++ *    güvenilir yazma b31, paket b30, veri etiketi b29, bağlam b28:25 kapalı); sbc yoksa stop (CMD12) şart;
++ *  - [arg, arg + blok) ⊆ [kk_yaz_bas, kk_yaz_son) (DT aralığı, mmc_start_host'ta okunur; block.c'den bağımsız).
++ */
++#ifdef CONFIG_KK_EMMC_YAZMA_SINAMA
++/*
++ * YALNIZ QEMU sınama derlemesi: katmanların birbirinden bağımsızlığını göstermek için TEK katmanı atlar.
++ * 0 = ikisi de çalışır; 1 = blok katmanı kapısı atlanır (yalnız core korur); 2 = core'un pencere sınırı
++ * denetimi atlanır (yalnız blok katmanı korur). Tek değişken: iki katman aynı anda atlanamaz.
++ * Cihaz .config'inde CONFIG_KK_EMMC_YAZMA_SINAMA yoktur (build.sh denetler).
++ */
++static int kk_sinama_atla;
++module_param_named(kk_sinama_atla, kk_sinama_atla, int, 0644);
++MODULE_PARM_DESC(kk_sinama_atla, "Kara Kutu QEMU: 1 blok katmani, 2 core pencere siniri atlanir (yalniz sinama)");
++
++int kk_mmc_sinama_atla(void)
++{
++	int v = READ_ONCE(kk_sinama_atla);
++
++	return (v == 1 || v == 2) ? v : 0;
++}
++#endif
++
++static bool kk_mmc_yaz_kart(struct mmc_card *card)
++{
++#ifdef CONFIG_KK_EMMC_YAZMA_SINAMA
++	if (card->type == MMC_TYPE_SD)	/* yalnız QEMU sınama derlemesi (sd-card); cihaz .config'inde yok */
++		return mmc_card_blockaddr(card);
++#endif
++	return mmc_card_mmc(card) && mmc_card_blockaddr(card) &&
++	       !(card->ext_csd.part_config & EXT_CSD_PART_CONFIG_ACC_MASK);
++}
++
++static const char *kk_mmc_yaz_neden(struct mmc_host *host, struct mmc_request *mrq)
++{
++	struct mmc_card *card = host->card;
++	struct mmc_data *data = mrq->data;
++	u64 bas = mrq->cmd->arg, n;
++
++	if (!host->kk_yaz_son)		/* pencere tanımsız: bugünkü karar ve gerekçe metni */
++		return "kati: izinli degil";
++	if (!READ_ONCE(host->kk_yaz_acik) || READ_ONCE(host->kk_yaz_kilit))
++		return "kati: yazma penceresi kapali";
++	if (!card || host->cqe_enabled || !kk_mmc_yaz_kart(card))
++		return "kati: yazma kart/erisim";
++	if (!data || data->blksz != 512 || !data->blocks ||
++	    (data->flags & (MMC_DATA_REL_WR | MMC_DATA_DAT_TAG | MMC_DATA_FORCED_PRG)))
++		return "kati: yazma verisi";
++	n = data->blocks;
++	if (mrq->cmd->opcode == MMC_WRITE_BLOCK) {
++		if (n != 1 || mrq->sbc || mrq->stop)
++			return "kati: CMD24 bicim";
++	} else if (mrq->sbc) {
++		if (mrq->sbc->arg != n)
++			return "kati: CMD23 yazma sayisi/bayrak";
++	} else if (!mrq->stop) {
++		return "kati: CMD25 stop yok";
++	}
++#ifdef CONFIG_KK_EMMC_YAZMA_SINAMA
++	if (kk_mmc_sinama_atla() == 2)
++		return NULL;
++#endif
++	if (bas < host->kk_yaz_bas || bas >= host->kk_yaz_son || n > host->kk_yaz_son - bas)
++		return "kati: yazma pencere disi";
++	return NULL;
++}
++#endif /* CONFIG_KK_EMMC_YAZMA */
++
++/*
++ * Katı mod kararı: yalnız opcode ve argüman kuralı. Her izinli opcode'un veri yönü sabittir
++ * (yok ya da okuma); istekteki veri bayrağı bununla uyuşmazsa red. Yani veri bayrağı izni
++ * yalnız daraltır. CMD23 yalnız bir okuma isteğinin sbc'si, CMD12 yalnız verisiz ya da stop.
++ */
++static const char *kk_mmc_neden_kati(struct mmc_host *host, struct mmc_request *mrq)
++{
++	struct mmc_command *cmd = mrq->cmd;
++	struct mmc_data *data = mrq->data;
++	u32 op = cmd->opcode, arg = cmd->arg;
++#ifdef CONFIG_KK_EMMC_YAZMA
++	int veri;	/* 0: verisiz olmalı, 1: okuma verisi olmalı, 2: yazma verisi olmalı (G46) */
++	const char *yaz;
++#else
++	int veri;	/* 0: verisiz olmalı, 1: okuma verisi olmalı */
++#endif
++	bool argok;
++	bool app = host->kk_app_cmd;
++
++	host->kk_app_cmd = false;
++	if (app)	/* CMD55 sonrası (eMMC'de üreticiye özgü uygulama komutu): her zaman red */
++		return "kati: CMD55 sonrasi";
++	switch (op) {
++	case 0:  veri = 0; argok = arg == 0; break;			/* GO_IDLE */
++	case 1:  veri = 0; argok = true; break;				/* SEND_OP_COND (OCR) */
++	case 2:  veri = 0; argok = true; break;				/* ALL_SEND_CID */
++	case 3:  veri = 0; argok = (arg & 0xFFFF) == 0; break;		/* SET_RELATIVE_ADDR */
++	case 5:  veri = 0; argok = (arg & 0x7FFF) == 0; break;		/* SLEEP_AWAKE (bit15 uyku) */
++	case 6:  veri = 0; argok = host->kk_switch_ok && host->kk_switch_arg == arg; break;
++	case 7:  veri = 0; argok = (arg & 0xFFFF) == 0; break;		/* SELECT/DESELECT */
++	case 8:  veri = 1; argok = arg == 0; break;			/* SEND_EXT_CSD */
++	case 9:  veri = 0; argok = (arg & 0xFFFF) == 0; break;		/* SEND_CSD */
++	case 10: veri = 0; argok = (arg & 0xFFFF) == 0; break;		/* SEND_CID */
++	case 12: veri = 0; argok = (arg & 0xFFFF) == 0; break;		/* STOP_TRANSMISSION */
++	case 13: veri = 0; argok = (arg & 0xFFFF) == 0; break;		/* SEND_STATUS */
++	case 16: veri = 0; argok = arg == 512; break;			/* SET_BLOCKLEN */
++	case 17: veri = 1; argok = true; break;				/* READ_SINGLE_BLOCK */
++	case 18: veri = 1; argok = true; break;				/* READ_MULTIPLE_BLOCK */
++	case 21: veri = 1; argok = arg == 0; break;			/* G34: SEND_TUNING_BLOCK_HS200 (yalnız okuma) */
++#ifdef CONFIG_KK_EMMC_YAZMA
++	case 24: case 25:	/* G46: WRITE_BLOCK / WRITE_MULTIPLE_BLOCK, yalnız açık pencere içinde */
++		yaz = kk_mmc_yaz_neden(host, mrq);
++		if (yaz)
++			return yaz;
++		veri = 2; argok = true; break;
++#endif
++	default:
++		return "kati: izinli degil";
++	}
++	if (!argok)
++		return "kati: argüman";
++	if (veri == 0 && data)
++		return "kati: beklenmeyen veri";
++	if (veri == 1 && (!data || (data->flags & MMC_DATA_WRITE) || !(data->flags & MMC_DATA_READ)))
++		return "kati: okuma verisi bekleniyordu";
++#ifdef CONFIG_KK_EMMC_YAZMA
++	if (veri == 2 && (!data || !(data->flags & MMC_DATA_WRITE) || (data->flags & MMC_DATA_READ)))
++		return "kati: yazma verisi bekleniyordu";
++	if (mrq->sbc) {		/* yalnız 17/18 okumasının ya da (G46) 25 yazmasının parçası, yalnız blok sayısı */
++		if ((op != 17 && op != 18 && op != 25) || mrq->sbc->opcode != MMC_SET_BLOCK_COUNT ||
++		    (mrq->sbc->arg & 0xFFFF0000))
++			return "kati: CMD23";
++	}
++#else
++	if (mrq->sbc) {		/* yalnız 17/18 okumasının parçası, yalnız blok sayısı */
++		if ((op != 17 && op != 18) || mrq->sbc->opcode != MMC_SET_BLOCK_COUNT ||
++		    (mrq->sbc->arg & 0xFFFF0000))
++			return "kati: CMD23";
++	}
++#endif
++	if (mrq->stop && mrq->stop->opcode != MMC_STOP_TRANSMISSION)
++		return "kati: stop";
++	return NULL;
++}
++
++/*
++ * Kara Kutu (G44): SDIO-yalnız host (Hi1102, dwmmc2). Bir host yalnız şu koşulların HEPSİ birden varsa
++ * SDIO-yalnız olur: DT "karakutu,sdio-yalniz", "no-sd", "no-mmc", "non-removable" ve "no-sdio" YOK.
++ * eMMC host'u (no-sd + no-sdio) bu koşulu hiçbir zaman sağlamaz; onun için karar G29 ile aynıdır (katı).
++ */
++static bool kk_mmc_sdio_uygun(struct mmc_host *host, bool dt_sdio)
++{
++	u32 c2 = host->caps2;
++
++	return dt_sdio && (c2 & MMC_CAP2_NO_SD) && (c2 & MMC_CAP2_NO_MMC) && !(c2 & MMC_CAP2_NO_SDIO) &&
++	       (host->caps & MMC_CAP_NONREMOVABLE);
++}
++
++/* mmc_start_host kararı: 0 = yok (G28 SD dalı), 1 = katı (G29 "DT no-sd"), 2 = SDIO-yalnız (G44) */
++static int kk_mmc_kip(struct mmc_host *host, bool dt_sdio)
++{
++	if (kk_mmc_sdio_uygun(host, dt_sdio))
++		return 2;
++	return (host->caps2 & MMC_CAP2_NO_SD) ? 1 : 0;
++}
++
++/*
++ * SDIO-yalnız host'ta izinli olanların TAM listesi (listede olmayan her şey red):
++ *   CMD0 arg 0; CMD3 arg 0; CMD5 arg[31:25] = 0 (OCR + S18R); CMD7 arg[15:0] = 0  — hepsi verisiz;
++ *   CMD52 verisiz, stuff bitleri (b26, b8) 0; kart henüz yoksa (init) yalnız fonksiyon 0 (CCCR/CIS);
++ *   CMD53 yalnız kart SDIO iken; veri şart; veri yönü arg b31 ile aynı (b31=1 yalnız yazma, 0 yalnız okuma).
++ * sbc (CMD23) ve stop hiçbir zaman yok. CMD55/ACMD yok. Kart varsa ve SDIO değilse her şey red.
++ * Bu listede eMMC'ye yazan/silen hiçbir opcode yok (6, 16-18, 23-30, 35-38, 42, 49, 54, 56 ...).
++ *
++ * G48 (O9; yalnız DARALTIR, okumalar değişmez): YAZMALAR (CMD52/CMD53 b31 = 1) yalnız şu listede:
++ *   CMD52 (RAW b27 = 0):  fn0 CCCR 0x02 IOEx  değer ⊆ 0x02          (sdio_enable_func, H1)
++ *                          fn0 CCCR 0x06 ABORT değer ⊆ 0x0F          (mmc çekirdeği sdio_reset RES, K1)
++ *                          fn0 CCCR 0x07 BIC   değer[1:0] = 10b       (mmc çekirdeği 4 bit veri yolu, K2)
++ *                          fn0 FBR1 0x110 = 0x00, 0x111 = 0x02        (blok 512, H2)
++ *                          fn0 0xF0 = 0x00                            (Hi1102 uyandırma, H5)
++ *                          fn1 0x08 değer ⊆ 0x07, fn1 0x09 değer ⊆ 0x07 (kesme temizle/aç, H3/H4)
++ *   CMD53: yalnız fn1, adres 0x00 (FIFO), sabit adres (OP b26 = 0)   (H6)
++ * Listede olmayan her SDIO yazması (fn >= 2, CCCR 0x04 IENx, 0x13 SPEED, 0x15/0x16, FBR/CIS'in geri kalanı, fn1'in
++ * diğer adresleri, artan adresli CMD53 yazması) RED. Tasarım: work/g47/wifi-m2/TASARIM-M2.md §4-5.2.
++ * G79: CCCR 0x13 SPEED yalnız host HS cap'i varken (mmc_core.kk_sdio_kip=1), değer ⊆ 0x03 (EHS); UHS cap'i varken
++ * (kip 2) değer ⊆ 0x07 (BSS SDR12..SDR104). Kip 2'de ayrıca CMD11 (kart yokken, arg 0, verisiz) ve CMD19 (arg 0, tek
++ * 64 B okuma bloğu; tuning) izinli. Kip 0'da (DT) üçü de RED.
++ */
++static const char *kk_mmc_sdio_yazma(struct mmc_host *host, u32 op, u32 arg, struct mmc_data *data)
++{
++	u32 fn = (arg >> 28) & 7, adr = (arg >> 9) & 0x1FFFF, v = arg & 0xFF;
++
++	if (op == 53) {
++		if (fn == 1 && adr == 0x00 && !(arg & BIT(26)))
++			return NULL;
++#ifdef CONFIG_KK_BT_KAPI
++		/* G153-B (onayli M1/M2): yalniz fn1 0x24 (HISDIO_REG_FUNC1_WRITE_MSG), 4 B,
++		 * deger yalniz BIT(7) (H2D_MSG_RESET_BCPU) veya BIT(12) (H2D_MSG_PM_BCPU_OFF). */
++		if (fn == 1 && adr == 0x24 && (arg & BIT(26)) && !(arg & BIT(27)) &&
++		    (arg & 0x1FFu) == 4u && data && data->blocks == 1 && data->blksz == 4 &&
++		    data->sg && data->sg_len == 1 && data->sg->length >= 4) {
++			const u8 *p = sg_virt(data->sg);
++			u32 msg = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
++
++			if (msg == BIT(7) || msg == BIT(12))
++				return NULL;
++			return "sdio: CMD53 0x24 H2D msg listede degil";
++		}
++#endif
++		return "sdio: CMD53 yazma listede degil";
++	}
++	if (arg & BIT(27))
++		return "sdio: CMD52 RAW yazma";
++	if (fn == 0) {
++		switch (adr) {
++		case 0x02:  return (v & ~0x02u) ? "sdio: CMD52 IOEx deger" : NULL;
++		case 0x06:  return (v & ~0x0Fu) ? "sdio: CMD52 ABORT deger" : NULL;
++		case 0x07:  return (v & 0x03u) != 0x02 ? "sdio: CMD52 BIC deger" : NULL;
++		/* G79 Wi-Fi-2 (G74 W2): CCCR 0x13 SPEED yalniz host'ta HS cap'i varken (sdio.c kk_sdio_kip=1 acar; DT'de yok).
++		 * Izinli deger v & ~0x03 == 0: b0 SHS salt okunur (okunan geri yazilir), b1 EHS. BSS[3:1] b2/b3 ve ust bitler RED. */
++		case 0x13:
++			/* G79 UHS (kip 2): BSS[3:1] 000/001/010/011 (SDR12/25/50/104) + SHS b0; 100 (DDR50) ve ust bitler RED */
++			if (host->caps & MMC_CAP_UHS)
++				return (v & ~0x07u) ? "sdio: CMD52 SPEED (UHS) deger" : NULL;
++			if (!(host->caps & MMC_CAP_SD_HIGHSPEED))
++				return "sdio: CMD52 SPEED (HS kapali)";
++			return (v & ~0x03u) ? "sdio: CMD52 SPEED deger" : NULL;
++		case 0x110: return v != 0x00 ? "sdio: CMD52 FBR1 blok deger" : NULL;
++		case 0x111: return v != 0x02 ? "sdio: CMD52 FBR1 blok deger" : NULL;
++		case 0xF0:  return v != 0x00 ? "sdio: CMD52 0xF0 deger" : NULL;
++		}
++	} else if (fn == 1 && (adr == 0x08 || adr == 0x09)) {
++		return (v & ~0x07u) ? "sdio: CMD52 F1 kesme deger" : NULL;
++	}
++	return "sdio: CMD52 yazma listede degil";
++}
++
++static const char *kk_mmc_neden_sdio(struct mmc_host *host, struct mmc_request *mrq)
++{
++	struct mmc_command *cmd = mrq->cmd;
++	struct mmc_data *data = mrq->data;
++	u32 op = cmd->opcode, arg = cmd->arg;
++	bool app = host->kk_app_cmd;
++	bool kart = host->card != NULL;
++
++	host->kk_app_cmd = false;
++	if (app)
++		return "sdio: CMD55 sonrasi";
++	if (kart && host->card->type != MMC_TYPE_SDIO)
++		return "sdio: kart SDIO degil";
++	if (mrq->sbc || mrq->stop)
++		return "sdio: sbc/stop";
++	switch (op) {
++	case 0:		/* GO_IDLE */
++		if (arg)
++			return "sdio: CMD0 arg";
++		break;
++	case 3:		/* SEND_RELATIVE_ADDR (SDIO: arg 0) */
++		if (arg)
++			return "sdio: CMD3 arg";
++		break;
++	case 5:		/* IO_SEND_OP_COND: OCR[23:0] + S18R (b24) */
++		if (arg & 0xFE000000)
++			return "sdio: CMD5 arg";
++		break;
++	case 7:		/* SELECT/DESELECT_CARD: RCA << 16 */
++		if (arg & 0xFFFF)
++			return "sdio: CMD7 arg";
++		break;
++	case 11:	/* G79: VOLTAGE_SWITCH (UHS, kart tanima sirasinda) */
++		if (!(host->caps & MMC_CAP_UHS))
++			return "sdio: CMD11 (UHS kapali)";
++		if (arg)
++			return "sdio: CMD11 arg";
++		if (kart)
++			return "sdio: CMD11 kart varken";
++		break;
++	case 19:	/* G79: SEND_TUNING_BLOCK (UHS SDR50/104 tuning): tek 64 B okuma */
++		if (!(host->caps & MMC_CAP_UHS))
++			return "sdio: CMD19 (UHS kapali)";
++		if (arg)
++			return "sdio: CMD19 arg";
++		if (!data || !(data->flags & MMC_DATA_READ) || (data->flags & MMC_DATA_WRITE) ||
++		    data->blksz != 64 || data->blocks != 1)
++			return "sdio: CMD19 veri";
++		return NULL;
++	case 52:	/* IO_RW_DIRECT: b31 R/W, [30:28] fn, b27 RAW, [25:9] adres, [7:0] veri */
++		if (arg & (BIT(26) | BIT(8)))
++			return "sdio: CMD52 stuff bit";
++		if (!kart && (arg & (7u << 28)))
++			return "sdio: CMD52 kart yokken fn != 0";
++		if (arg & BIT(31))		/* G48 O9: yazma listesi */
++			return kk_mmc_sdio_yazma(host, 52, arg, data) ?: (data ? "sdio: beklenmeyen veri" : NULL);
++		break;
++	case 53:	/* IO_RW_EXTENDED */
++		if (!kart)
++			return "sdio: CMD53 kart yok";
++		if (!data)
++			return "sdio: CMD53 verisiz";
++		if (arg & BIT(31)) {
++			if (!(data->flags & MMC_DATA_WRITE) || (data->flags & MMC_DATA_READ))
++				return "sdio: CMD53 yon (yazma)";
++			return kk_mmc_sdio_yazma(host, 53, arg, data);	/* G48 O9 + G153-B M1/M2 */
++		} else {
++			if (!(data->flags & MMC_DATA_READ) || (data->flags & MMC_DATA_WRITE))
++				return "sdio: CMD53 yon (okuma)";
++		}
++		return NULL;
++	default:
++		return "sdio: izinli degil";
++	}
++	if (data)
++		return "sdio: beklenmeyen veri";
++	return NULL;
++}
++
++static const char *kk_mmc_neden(struct mmc_host *host, struct mmc_request *mrq)
++{
++	if (kk_mmc_kati(host))			/* katı mod her zaman önce (eMMC host'u burada kalır) */
++		return kk_mmc_neden_kati(host, mrq);
++	if (host->kk_sdio) {			/* G44 */
++		if (!kk_mmc_sdio_uygun(host, true))	/* bayrak var, host koşulu yok: tutarsız -> hepsi red */
++			return "sdio: host kosulu tutarsiz";
++		return kk_mmc_neden_sdio(host, mrq);
++	}
++	return kk_mmc_neden_sd(host, mrq);
++}
++
++static bool kk_mmc_filtre(struct mmc_host *host, struct mmc_request *mrq)
++{
++	const char *neden = kk_mmc_neden(host, mrq);
++
++	if (!neden) {
++		if (mrq->cmd->opcode == MMC_APP_CMD)
++			host->kk_app_cmd = true;
++		return true;
++	}
++	host->kk_blocked++;
++	pr_warn("%s: kk: mmc write blocked: CMD%u arg=0x%08x (%s) toplam=%u\n",
++		mmc_hostname(host), mrq->cmd->opcode, mrq->cmd->arg, neden, host->kk_blocked);
++	mrq->cmd->error = -EPERM;
++	mrq->cmd->retries = 0;		/* yeniden deneme yok */
++	if (mrq->sbc)
++		mrq->sbc->error = -EPERM;
++	if (mrq->data) {
++		mrq->data->error = -EPERM;
++		mrq->data->bytes_xfered = 0;
++	}
++	return false;
++}
++
+ static void __mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
+ {
+ 	int err;
+ 
++	if (!kk_mmc_filtre(host, mrq)) {
++		mmc_request_done(host, mrq);
++		return;
++	}
++
+ 	/* Assumes host controller has been runtime resumed by mmc_claim_host */
+ 	err = mmc_retune(host);
+ 	if (err) {
+@@ -451,6 +923,10 @@ int mmc_cqe_start_req(struct mmc_host *host, struct mmc_request *mrq)
+ 	if (err)
+ 		goto out_err;
+ 
++	if (!kk_mmc_filtre(host, mrq)) {	/* Kara Kutu: CQE yolu da (G28'de CQE kapalı) */
++		err = -EPERM;
++		goto out_err;
++	}
+ 	err = host->cqe_ops->cqe_request(host, mrq);
+ 	if (err)
+ 		goto out_err;
+@@ -2288,8 +2764,51 @@ void mmc_rescan(struct work_struct *work)
+ 		mmc_schedule_delayed_work(&host->detect, HZ);
+ }
+ 
++#ifdef CONFIG_KK_EMMC_YAZMA
++/*
++ * Kara Kutu (G46): yazma penceresinin üst sınırı. Yalnız DT "no-sd" (katı) host'ta (QEMU sınama
++ * derlemesinde SD host'ta da), DT "karakutu,yazma-araligi" = <baslangic uzunluk> (512 B sektör).
++ * Özellik yoksa sessizce çıkar: kk_yaz_son = 0, bugünkü davranış. Geçersizse (ilk 34 sektör, 0 uzunluk)
++ * pencere yine tanımsız kalır. Pencereyi bu fonksiyon AÇMAZ; açma block.c'de (GPT + EXT_CSD doğrulaması).
++ * G47: G44 SDIO-yalnız host'ta (kk_mmc_kip 2) hiç okunmaz; pencere yalnız katı host'a aittir.
++ */
++static void kk_mmc_yaz_aralik_oku(struct mmc_host *host)
++{
++	u32 v[2] = { 0, 0 };
++
++	if (!host->parent || device_property_read_u32_array(host->parent, "karakutu,yazma-araligi", v, 2))
++		return;
++	if (v[0] < 34 || !v[1]) {
++		pr_warn("%s: kk: yazma-araligi gecersiz (%u, %u); pencere yok\n", mmc_hostname(host), v[0], v[1]);
++		return;
++	}
++	host->kk_yaz_bas = v[0];
++	host->kk_yaz_son = (u64)v[0] + v[1];
++	pr_warn("%s: kk: yazma penceresi siniri [%llu, %llu) (kapali)\n", mmc_hostname(host),
++		host->kk_yaz_bas, host->kk_yaz_son);
++}
++#endif
++
+ void mmc_start_host(struct mmc_host *host)
+ {
++	switch (kk_mmc_kip(host, device_property_read_bool(host->parent, "karakutu,sdio-yalniz"))) {
++	case 1:					/* Kara Kutu (G29): DT "no-sd" */
++		kk_mmc_kati_ac(host, "DT no-sd");
++#ifdef CONFIG_KK_EMMC_YAZMA
++		kk_mmc_yaz_aralik_oku(host);	/* G46 */
++#endif
++		break;
++	case 2:					/* Kara Kutu (G44): SDIO-yalnız (katı mod açılmaz) */
++		host->kk_sdio = true;
++		pr_warn("%s: kk: sdio-yalniz host (CMD0/3/5/7/52/53; katı mod onceligi korunur)\n",
++			mmc_hostname(host));
++		break;
++#ifdef CONFIG_KK_EMMC_YAZMA_SINAMA
++	default:				/* G46 yalnız QEMU: SD host (pencere yalnız kk_kati=1 ile katıyken işler) */
++		kk_mmc_yaz_aralik_oku(host);
++		break;
++#endif
++	}
+ 	host->f_init = max(min(freqs[0], host->f_max), host->f_min);
+ 	host->rescan_disable = 0;
+ 
+diff --git a/drivers/mmc/core/core.h b/drivers/mmc/core/core.h
+index 37091a6589edb59ec7c6bba3b9cfd959b9786b56..54590f9aa22c1d139eb8c468487c5a6ff60ddae1 100644
+--- a/drivers/mmc/core/core.h
++++ b/drivers/mmc/core/core.h
+@@ -199,4 +199,19 @@ static inline int mmc_flush_cache(struct mmc_host *host)
+ 	return 0;
+ }
+ 
++/* Kara Kutu (G29): eMMC katı mod (core.c) */
++void kk_mmc_kati_ac(struct mmc_host *host, const char *neden);
++bool kk_mmc_kati(struct mmc_host *host);
++#ifdef CONFIG_KK_EMMC_YAZMA
++/* G46: pencere tanımlı katı host. Yalnız bu durumda yazma kısıtları (REL_WR/FUA, veri etiketi, discard
++ * bildirimi yok) ve blok katmanı kapısı devrededir; pencere tanımsızsa her şey bugünkü gibi. */
++static inline bool kk_mmc_yaz_kisit(struct mmc_host *host)
++{
++	return host->kk_yaz_son && kk_mmc_kati(host);
++}
++#endif
++#ifdef CONFIG_KK_EMMC_YAZMA_SINAMA
++int kk_mmc_sinama_atla(void);	/* G46: yalnız QEMU sınama; 1 blok katmanı, 2 core sınırı atlanır */
++#endif
++
+ #endif
+diff --git a/drivers/mmc/core/mmc.c b/drivers/mmc/core/mmc.c
+index bbe4439c7edbf083f4fe0e72a102389b5d5def9b..28101c2c31a5d35df1e1c9b977e689d34444a3e0 100644
+--- a/drivers/mmc/core/mmc.c
++++ b/drivers/mmc/core/mmc.c
+@@ -428,6 +428,7 @@ static int mmc_decode_ext_csd(struct mmc_card *card, u8 *ext_csd)
+ 	if (card->ext_csd.rev >= 3) {
+ 		u8 sa_shift = ext_csd[EXT_CSD_S_A_TIMEOUT];
+ 		card->ext_csd.part_config = ext_csd[EXT_CSD_PART_CONFIG];
++		card->ext_csd.kk_raw_part_config = ext_csd[EXT_CSD_PART_CONFIG];
+ 
+ 		/* EXT_CSD value is in units of 10ms, but we store in ms */
+ 		card->ext_csd.part_time = 10 * ext_csd[EXT_CSD_PART_SWITCH_TIME];
+@@ -1593,9 +1594,23 @@ static int mmc_hs200_tuning(struct mmc_card *card)
+  * In the case of a resume, "oldcard" will contain the card
+  * we're trying to reinitialise.
+  */
++/*
++ * Kara Kutu (G34): HS200 seçimi ya da tuning başarısız olursa host'tan HS200 yeteneği kaldırılır ve init hata
++ * döner; mmc_rescan bir sonraki frekansta kartı CMD0'dan yeniden açar (HS200'süz -> HS). Kart her durumda açılır.
++ */
++static void kk_hs200_vazgec(struct mmc_host *host, const char *ne, int err)
++{
++	if (!(host->caps2 & MMC_CAP2_HS200))
++		return;
++	host->caps2 &= ~(MMC_CAP2_HS200 | MMC_CAP2_HS400 | MMC_CAP2_HS400_ES);
++	pr_warn("%s: kk: HS200 %s basarisiz (%d): HS200 birakildi, kart HS ile yeniden acilacak\n",
++		mmc_hostname(host), ne, err);
++}
++
+ static int mmc_init_card(struct mmc_host *host, u32 ocr,
+ 	struct mmc_card *oldcard)
+ {
++	bool kk_hs200_deneme;
+ 	struct mmc_card *card;
+ 	int err;
+ 	u32 cid[4];
+@@ -1806,14 +1821,20 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
+ 	/*
+ 	 * Select timing interface
+ 	 */
++	kk_hs200_deneme = !!(card->mmc_avail_type & EXT_CSD_CARD_TYPE_HS200);
+ 	err = mmc_select_timing(card);
+-	if (err)
++	if (err) {
++		if (kk_hs200_deneme)	/* G34: HS200 seçimi başarısız -> HS200 bırakılır, kart yeniden HS açılır */
++			kk_hs200_vazgec(host, "secim", err);
+ 		goto free_card;
++	}
+ 
+ 	if (mmc_card_hs200(card)) {
+ 		host->doing_init_tune = 1;
+ 
+ 		err = mmc_hs200_tuning(card);
++		if (err)	/* G34: tuning başarısız -> HS200 bırakılır */
++			kk_hs200_vazgec(host, "tuning", err);
+ 		if (!err)
+ 			err = mmc_select_hs400(card);
+ 
+@@ -2307,6 +2328,9 @@ int mmc_attach_mmc(struct mmc_host *host)
+ 	if (err)
+ 		return err;
+ 
++	/* Kara Kutu (G29): CMD1'e yanıt verdi = kart eMMC -> bu host kalıcı olarak katı modda */
++	kk_mmc_kati_ac(host, "kart eMMC (CMD1 yaniti)");
++
+ 	mmc_attach_bus(host, &mmc_ops);
+ 	if (host->ocr_avail_mmc)
+ 		host->ocr_avail = host->ocr_avail_mmc;
+diff --git a/drivers/mmc/core/mmc_ops.c b/drivers/mmc/core/mmc_ops.c
+index 3b3adbddf6641e070c0030e66c0fa8c69535b89c..91bfe10891cae6d873e935b7519a13535b9f5b02 100644
+--- a/drivers/mmc/core/mmc_ops.c
++++ b/drivers/mmc/core/mmc_ops.c
+@@ -592,6 +592,35 @@ EXPORT_SYMBOL_GPL(mmc_prepare_busy_cmd);
+  *
+  *	Modifies the EXT_CSD register for selected card.
+  */
++/*
++ * Kara Kutu (G28): eMMC SWITCH (CMD6) en küçük beyaz liste. Yalnız uçucu, kart init'inin
++ * kullandığı baytlar: HS_TIMING {legacy, HS}, BUS_WIDTH {1,4,8 bit SDR} ve PART_CONFIG'te
++ * yalnız kullanıcı alanına dönüş (erişim bitleri 0, boot bitleri kartın ham değeriyle aynı).
++ * Diğer her şey -EBADMSG: mmc_init_card bunu "özellik kapalı" sayıp sürer (cache, HPI,
++ * ERASE_GROUP_DEF, POWER_OFF_NOTIFICATION, POWER_CLASS, FLUSH_CACHE, BKOPS, sanitize ...).
++ */
++static bool kk_switch_izinli(struct mmc_card *card, u8 set, u8 index, u8 value)
++{
++	if (set != EXT_CSD_CMD_SET_NORMAL)
++		return false;
++	switch (index) {
++	case EXT_CSD_HS_TIMING:
++		/* G34: + HS200 = 0x02 tam bayt (sürücü gücü alanı 0: host select_drive_strength tanımsız,
++		 * mmc_select_drive_strength() 0 döner). HS400 (0x03) ve sürücü gücü bitli değerler yok. */
++		return value == EXT_CSD_TIMING_BC || value == EXT_CSD_TIMING_HS ||
++		       value == EXT_CSD_TIMING_HS200;
++	case EXT_CSD_BUS_WIDTH:
++		return value == EXT_CSD_BUS_WIDTH_1 || value == EXT_CSD_BUS_WIDTH_4 ||
++		       value == EXT_CSD_BUS_WIDTH_8;
++	case EXT_CSD_PART_CONFIG:
++		return (value & EXT_CSD_PART_CONFIG_ACC_MASK) == 0 &&
++		       (value & ~EXT_CSD_PART_CONFIG_ACC_MASK) ==
++		       (card->ext_csd.kk_raw_part_config & ~EXT_CSD_PART_CONFIG_ACC_MASK);
++	default:
++		return false;
++	}
++}
++
+ int __mmc_switch(struct mmc_card *card, u8 set, u8 index, u8 value,
+ 		unsigned int timeout_ms, unsigned char timing,
+ 		bool send_status, bool retry_crc_err, unsigned int retries)
+@@ -615,9 +644,19 @@ int __mmc_switch(struct mmc_card *card, u8 set, u8 index, u8 value,
+ 		  (index << 16) |
+ 		  (value << 8) |
+ 		  set;
++	if (!kk_switch_izinli(card, set, index, value)) {
++		host->kk_blocked++;
++		pr_warn("%s: kk: mmc write blocked: CMD6 SWITCH ext_csd[%u]=0x%02x (beyaz listede degil)\n",
++			mmc_hostname(host), index, value);
++		err = -EBADMSG;
++		goto out;
++	}
+ 	use_r1b_resp = mmc_prepare_busy_cmd(host, &cmd, timeout_ms);
+ 
++	host->kk_switch_arg = cmd.arg;	/* core.c filtresi yalnız bu argümanı geçirir */
++	host->kk_switch_ok = true;
+ 	err = mmc_wait_for_cmd(host, &cmd, retries);
++	host->kk_switch_ok = false;
+ 	if (err)
+ 		goto out;
+ 
+diff --git a/drivers/mmc/core/queue.c b/drivers/mmc/core/queue.c
+index 73814b7529f6e79f33f784335b652e42601f8541..a4a43f3c90e387cb0d95a8272ec699ffbf7cef24 100644
+--- a/drivers/mmc/core/queue.c
++++ b/drivers/mmc/core/queue.c
+@@ -363,7 +363,11 @@ static struct gendisk *mmc_alloc_disk(struct mmc_queue *mq,
+ 	};
+ 	struct gendisk *disk;
+ 
++#ifdef CONFIG_KK_EMMC_YAZMA
++	if (mmc_can_erase(card) && !kk_mmc_yaz_kisit(host))	/* G46: pencereli katı host'ta silme ailesi bildirilmez */
++#else
+ 	if (mmc_can_erase(card))
++#endif
+ 		mmc_queue_setup_discard(card, &lim);
+ 
+ 	lim.max_hw_sectors = min(host->max_blk_count, host->max_req_size / 512);
+diff --git a/drivers/mmc/core/sdio.c b/drivers/mmc/core/sdio.c
+index 2e37700ae36e73210b3df650363aa8cae7b23431..57ae12d11c685170e427e0f21d13efb9fed50457 100644
+--- a/drivers/mmc/core/sdio.c
++++ b/drivers/mmc/core/sdio.c
+@@ -231,7 +231,12 @@ static int sdio_read_cccr(struct mmc_card *card, u32 ocr)
+ 			if (ret)
+ 				goto out;
+ 
+-			if (data & SDIO_INTERRUPT_EXT_SAI) {
++			/*
++			 * Kara Kutu G79: SDIO-yalniz host'ta asenkron kesme (CCCR 0x16 EAI) ACILMAZ: 4.9 bu yazmayi yapmaz
++			 * (kart 4.9'daki gibi calisir; enable_async_irq'yi yalniz mtk-sd kullanir) ve suzgec listesinde yoktur.
++			 * G79 3B ilk denemesi: yazma reddi sdio_read_cccr'i dusurdu, CMD11 sonrasi kart birakildi.
++			 */
++			if ((data & SDIO_INTERRUPT_EXT_SAI) && !card->host->kk_sdio) {
+ 				data |= SDIO_INTERRUPT_EXT_EAI;
+ 				ret = mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_INTERRUPT_EXT,
+ 						       data, NULL);
+@@ -394,6 +399,106 @@ static int sdio_enable_4bit_bus(struct mmc_card *card)
+ /*
+  * Test if the card supports high-speed mode and, if so, switch to it.
+  */
++/*
++ * Kara Kutu G79 Wi-Fi-2: SDIO kipi. mmc_core.kk_sdio_kip kullanici alanindan (kk-wifi-yukle, /var/lib/kk-kok/wifi-sdio)
++ * kart taranmadan ONCE yazilir; yalniz SDIO-yalniz host (host->kk_sdio) icin, her mmc_attach_sdio basinda uygulanir:
++ *   0 = DT aynen (bugunku: max-frequency 25 MHz, HS yok; fiili 22,528 MHz) - caps/f_max DT'den geri kurulur;
++ *   1 = HS: MMC_CAP_SD_HIGHSPEED + f_max 50 MHz -> CCCR 0x13 EHS (core.c suzgeci yalniz bu cap varken izin verir),
++ *       saat istegi 50 MHz, dw_mmc-k3 bolucusuyle fiili 40,55 MHz (ciu 202,752 / 5).
++ *   2 = UHS (4.9 gibi): MMC_CAP_UHS_SDR12/25/50 (+SDR104 kk_sdio_uhs=104) + f_max 208/100 MHz -> CMD5 S18R, CMD11, CCCR 0x13
++ *       BSS, CMD19 tuning (core.c suzgeci yalniz UHS cap'i varken izin verir); saat dw_mmc-k3 + kk-sdio-kapi CRG boleni
++ *       (SDR104 180,2 MHz; tuning basarisizsa 90,1 MHz; SDR50 90,1 MHz). Kart UHS'e gecemezse (S18A/CCCR) DT'ye doner
++ *       (25 MHz); CMD11 sonrasi kart 1,8 V'ta kalir, tuning tamamen basarisizsa kart birakilir (kurtarma: reboot).
++ * HS gecisi (EHS yazmasi) basarisizsa bir kez geri cekilir: EHS temizlenir, caps/f_max DT'ye doner, kart ayni acilista
++ * 25 MHz'de devam eder (kk_sdio_hs_hata++). Etkin kip: kk_sdio_etkin (0/1). Deger disi yazma -EINVAL.
++ */
++#define KK_SDIO_HS_HZ	50000000u
++static int kk_sdio_kip;
++static int kk_sdio_kip_set(const char *val, const struct kernel_param *kp)
++{
++	int v, r = kstrtoint(val, 0, &v);
++
++	if (r)
++		return r;
++	if (v < 0 || v > 2)
++		return -EINVAL;
++	WRITE_ONCE(kk_sdio_kip, v);
++	return 0;
++}
++static const struct kernel_param_ops kk_sdio_kip_ops = {
++	.set = kk_sdio_kip_set,
++	.get = param_get_int,
++};
++module_param_cb(kk_sdio_kip, &kk_sdio_kip_ops, &kk_sdio_kip, 0644);
++MODULE_PARM_DESC(kk_sdio_kip, "Kara Kutu G79: SDIO kipi 0 = DT (25 MHz), 1 = HS (50 MHz istek), 2 = UHS; bir sonraki kart taramasinda uygulanir");
++static int kk_sdio_uhs = 104;
++static int kk_sdio_uhs_set(const char *val, const struct kernel_param *kp)
++{
++	int v, r = kstrtoint(val, 0, &v);
++
++	if (r)
++		return r;
++	if (v != 50 && v != 104)
++		return -EINVAL;
++	WRITE_ONCE(kk_sdio_uhs, v);
++	return 0;
++}
++static const struct kernel_param_ops kk_sdio_uhs_ops = {
++	.set = kk_sdio_uhs_set,
++	.get = param_get_int,
++};
++module_param_cb(kk_sdio_uhs, &kk_sdio_uhs_ops, &kk_sdio_uhs, 0644);
++MODULE_PARM_DESC(kk_sdio_uhs, "Kara Kutu G79: kip 2 ust siniri 104 = SDR104 (180 MHz), 50 = SDR50 (90 MHz)");
++static int kk_sdio_uhs_hata;
++module_param_named(kk_sdio_uhs_hata, kk_sdio_uhs_hata, int, 0444);
++static int kk_sdio_etkin;
++module_param_named(kk_sdio_etkin, kk_sdio_etkin, int, 0444);
++/* kk-hi1102-yukle A0: 50 MHz saat istegi yalniz HS gercekten etkinken kabul edilir */
++int kk_sdio_etkin_oku(void)
++{
++	return READ_ONCE(kk_sdio_etkin);
++}
++EXPORT_SYMBOL_GPL(kk_sdio_etkin_oku);
++static int kk_sdio_hs_hata;
++module_param_named(kk_sdio_hs_hata, kk_sdio_hs_hata, int, 0444);
++
++static void kk_sdio_kip_uygula(struct mmc_host *host)
++{
++	int kip = READ_ONCE(kk_sdio_kip);
++
++	if (!host->kk_sdio)
++		return;
++	if (!host->kk_dt_kayit) {
++		host->kk_dt_caps = host->caps;
++		host->kk_dt_f_max = host->f_max;
++		host->kk_dt_kayit = true;
++	}
++	host->caps = host->kk_dt_caps;
++	host->f_max = host->kk_dt_f_max;
++	kk_sdio_etkin = 0;
++	if (kip == 1) {
++		host->caps |= MMC_CAP_SD_HIGHSPEED;
++		host->f_max = max(host->f_max, KK_SDIO_HS_HZ);
++	} else if (kip == 2) {
++		bool s104 = READ_ONCE(kk_sdio_uhs) == 104;
++
++		host->caps |= MMC_CAP_UHS_SDR12 | MMC_CAP_UHS_SDR25 | MMC_CAP_UHS_SDR50 | (s104 ? MMC_CAP_UHS_SDR104 : 0);
++		host->f_max = max(host->f_max, s104 ? UHS_SDR104_MAX_DTR : UHS_SDR50_MAX_DTR);
++	}
++	pr_info("%s: kk: sdio: kip=%d caps=0x%08x f_max=%u (DT caps=0x%08x f_max=%u)\n", mmc_hostname(host), kip,
++		host->caps, host->f_max, host->kk_dt_caps, host->kk_dt_f_max);
++}
++
++/* G79: HS geri cekilmesi: caps/f_max DT'ye (kip 0) doner; suzgec bundan sonra CCCR 0x13 yazmasina izin vermez */
++static void kk_sdio_dt_don(struct mmc_host *host)
++{
++	if (host->kk_sdio && host->kk_dt_kayit) {
++		host->caps = host->kk_dt_caps;
++		host->f_max = host->kk_dt_f_max;
++	}
++	kk_sdio_etkin = 0;
++}
++
+ static int mmc_sdio_switch_hs(struct mmc_card *card, int enable)
+ {
+ 	int ret;
+@@ -867,16 +972,54 @@ static int mmc_sdio_init_card(struct mmc_host *host, u32 ocr,
+ 	/* Only if card supports 1.8v and UHS signaling */
+ 	if ((ocr & R4_18V_PRESENT) && card->sw_caps.sd3_bus_mode) {
+ 		err = mmc_sdio_init_uhs_card(card);
+-		if (err)
++		if (host->kk_sdio)
++			pr_info("%s: kk: sdio: uhs: sonuc=%d timing=%u saat=%u kart_uhs=0x%x\n", mmc_hostname(host), err,
++				host->ios.timing, host->ios.clock, card->sw_caps.sd3_bus_mode);
++		if (err) {
++			if (host->kk_sdio)
++				kk_sdio_uhs_hata++;
+ 			goto remove;
++		}
++		if (host->kk_sdio && host->ios.timing >= MMC_TIMING_UHS_SDR12 && host->ios.timing <= MMC_TIMING_UHS_DDR50)
++			kk_sdio_etkin = 2;
+ 	} else {
++		/* G79: kip 2 actiysa ama kart UHS'e gecmediyse (S18A yok / CCCR UHS yok): DT'ye (25 MHz) don; aksi halde
++		 * varsayilan hizda cis.max_dtr (150 MHz) ile f_max (208 MHz) arasinda yasadisi saat istenirdi */
++		if (host->kk_sdio && host->kk_dt_kayit && (host->caps & MMC_CAP_UHS) && !(host->kk_dt_caps & MMC_CAP_UHS)) {
++			kk_sdio_uhs_hata++;
++			pr_warn("%s: kk: sdio: UHS kurulamadi (ocr S18=%d kart_uhs=0x%x): DT (25 MHz) ile devam\n",
++				mmc_hostname(host), !!(ocr & R4_18V_PRESENT), card->sw_caps.sd3_bus_mode);
++			kk_sdio_dt_don(host);
++		}
+ 		/*
+ 		 * Switch to high-speed (if supported).
+ 		 */
++		/* G79: HS'yi bu kip actiysa (DT'de yok) kk_hs; sonucu ne olursa olsun kaydedilir */
++		bool kk_hs = host->kk_sdio && host->kk_dt_kayit && (host->caps & MMC_CAP_SD_HIGHSPEED) &&
++			     !(host->kk_dt_caps & MMC_CAP_SD_HIGHSPEED);
++
+ 		err = sdio_enable_hs(card);
+-		if (err > 0)
++		if (kk_hs)
++			pr_info("%s: kk: sdio: hs: kart_shs=%d sonuc=%d cis_max_dtr=%u\n", mmc_hostname(host),
++				card->cccr.high_speed, err, card->cis.max_dtr);
++		if (err > 0) {
+ 			mmc_set_timing(card->host, MMC_TIMING_SD_HS);
+-		else if (err)
++			if (kk_hs)
++				kk_sdio_etkin = 1;
++		} else if (kk_hs && !err) {
++			/* G79: kart SHS bildirmiyor: HS yok; f_max DT'ye (25 MHz) doner, varsayilan hizda 25 MHz'i asmaz */
++			pr_warn("%s: kk: sdio: hs YOK (kart SHS bildirmiyor): 25 MHz (DT) ile devam\n", mmc_hostname(host));
++			kk_sdio_dt_don(host);
++		} else if (kk_hs) {
++			/* G79: EHS yazmasi/okumasi basarisiz: EHS'yi temizle (cap hala acik), sonra DT'ye don */
++			kk_sdio_hs_hata++;
++			pr_warn("%s: kk: sdio: hs BASARISIZ (err %d): EHS temizleniyor, 25 MHz (DT) ile devam\n",
++				mmc_hostname(host), err);
++			err = mmc_sdio_switch_hs(card, false);
++			kk_sdio_dt_don(host);
++			if (err < 0)
++				goto remove;
++		} else if (err)
+ 			goto remove;
+ 
+ 		/*
+@@ -1222,6 +1365,7 @@ int mmc_attach_sdio(struct mmc_host *host)
+ 		return err;
+ 
+ 	mmc_attach_bus(host, &mmc_sdio_ops);
++	kk_sdio_kip_uygula(host);	/* G79 */
+ 	if (host->ocr_avail_sdio)
+ 		host->ocr_avail = host->ocr_avail_sdio;
+ 
+diff --git a/drivers/mmc/host/Kconfig b/drivers/mmc/host/Kconfig
+index fb0a018d02cf159291b950558e03ad870d17da41..2f570be67a1803c421b2fd62109a5cedb49d1c17 100644
+--- a/drivers/mmc/host/Kconfig
++++ b/drivers/mmc/host/Kconfig
+@@ -829,6 +829,15 @@ config MMC_DW_K3
+ 	  Synopsys DesignWare Memory Card Interface driver. Select this option
+ 	  for platforms based on Hisilicon K3 SoC's.
+ 
++config KK_DWMMC_NO_LOW_PWR
++	bool "Kara Kutu: DT karakutu,no-low-pwr ile dw_mmc LOW_PWR kapali (G51 M2c-B)"
++	depends on MMC_DW
++	default n
++	help
++	  Kara Kutu G51 M2c-B. Secilirse ve dw_mmc dugumunde "karakutu,no-low-pwr" ozelligi varsa slot
++	  DW_MMC_CARD_NO_LOW_PWR ile baslar: CLKENA'ya LOW_PWR (b16) yazilmaz (4.9 caps-wifi-no-lowpwr karsiligi).
++	  Ozellik yalniz mmc2 (dwmmc2) dugumunde. Kapaliyken dw_mmc.o degismez.
++
+ config MMC_DW_PCI
+ 	tristate "Synopsys Designware MCI support on PCI bus"
+ 	depends on MMC_DW && PCI
+diff --git a/drivers/mmc/host/dw_mmc-k3.c b/drivers/mmc/host/dw_mmc-k3.c
+index e8ee7c43f60b28bff0f7e66036312c52c0c4302e..86e157412616aae60167abbc8edeeca24327a746 100644
+--- a/drivers/mmc/host/dw_mmc-k3.c
++++ b/drivers/mmc/host/dw_mmc-k3.c
+@@ -55,6 +55,13 @@
+ struct k3_priv {
+ 	int ctrl_id;
+ 	u32 cur_speed;
++	u32 genclk_div;	/* Kara Kutu G62-2: GPIO[11:8]; varsayilan GENCLK_DIV */
++	/* Kara Kutu G79 (SDR104): SDIO ciu CRG boleni (kapi CLKDIV6[3:0]; 7 = bugunku 202,752 MHz), SDR104 hedef boleni
++	 * (0 = 180 MHz; tuning basarisizsa 1 = 90 MHz), gecerli UHS zamanlamasi ve ayarlanmis faz (-1 = yok) */
++	u32 kk_bolen;
++	u32 kk_uhs_bolen;
++	int kk_timing;
++	int kk_faz;
+ 	struct regmap	*reg;
+ };
+ 
+@@ -91,8 +98,8 @@ static struct hs_timing hs_timing_cfg[TIMING_MODE][TIMING_CFG_NUM] = {
+ 		{6, 0, 15, 15,},  /* 2: SD_HS */
+ 		{6, 0, 15, 15,},  /* 3: SDR12 */
+ 		{6, 0,  0,  0,},  /* 4: SDR25 */
+-		{4, 0, 12,  0,},  /* 5: SDR50 */
+-		{5, 4, 15,  0,},  /* 6: SDR104 */
++		{4, 0, 13,  0,},  /* 5: SDR50  (Kara Kutu G79: 4.9 libra SDIO satiri, faz 0..13) */
++		{5, 4, 17,  0,},  /* 6: SDR104 (Kara Kutu G79: 4.9 libra SDIO satiri, faz 0..17) */
+ 		{0},              /* 7: DDR50 */
+ 		{0},              /* 8: DDR52 */
+ 		{0},              /* 9: HS200 */
+@@ -235,8 +242,9 @@ static void dw_mci_hs_set_timing(struct dw_mci *host, int timing,
+ 
+ 	switch (timing) {
+ 	case MMC_TIMING_UHS_SDR104:
+-		if (smpl_phase >= USE_DLY_MIN_SMPL &&
+-				smpl_phase <= USE_DLY_MAX_SMPL)
++		/* Kara Kutu G79: SDIO'da 4.9 DT use_samdly_range = <12 16> */
++		if (ctrl_id == DWMMC_SDIO_ID ? (smpl_phase >= 12 && smpl_phase <= 16) :
++		    (smpl_phase >= USE_DLY_MIN_SMPL && smpl_phase <= USE_DLY_MAX_SMPL))
+ 			use_smpl_dly = 1;
+ 		fallthrough;
+ 	case MMC_TIMING_UHS_SDR50:
+@@ -256,7 +264,7 @@ static void dw_mci_hs_set_timing(struct dw_mci *host, int timing,
+ 
+ 	mci_writel(host, ENABLE_SHIFT, enable_shift);
+ 
+-	reg_value = FIELD_PREP(GPIO_CLK_DIV_MASK, GENCLK_DIV) |
++	reg_value = FIELD_PREP(GPIO_CLK_DIV_MASK, priv->genclk_div) |
+ 			     FIELD_PREP(GPIO_USE_SAMPLE_DLY_MASK, use_smpl_dly);
+ 	mci_writel(host, GPIO, (unsigned int)reg_value | GPIO_CLK_ENABLE);
+ 
+@@ -266,6 +274,13 @@ static void dw_mci_hs_set_timing(struct dw_mci *host, int timing,
+ 
+ static int dw_mci_hi3660_init(struct dw_mci *host)
+ {
++	struct k3_priv *kpriv = host->priv;
++
++	kpriv->genclk_div = GENCLK_DIV;
++	kpriv->kk_bolen = 7;
++	kpriv->kk_uhs_bolen = 0;
++	kpriv->kk_timing = -1;
++	kpriv->kk_faz = -1;
+ 	mci_writel(host, CDTHRCTL, SDMMC_SET_THLD(SDCARD_RD_THRESHOLD,
+ 		    SDMMC_CARD_RD_THR_EN));
+ 
+@@ -294,6 +309,68 @@ static int dw_mci_set_sel18(struct dw_mci *host, bool set)
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_KK_SDIO_KAPI_SDIO25)
++/*
++ * Kara Kutu G79 Wi-Fi-2 (SDR104/SDR50, yalniz SDIO denetcisi; UHS zamanlamasina yalniz mmc_core.kk_sdio_kip=2 ile gelinir).
++ * 4.9 libra SDIO tablosu: ciu PPLL0 1 622 016 000 Hz / (CLKDIV6[3:0] + 1), GPIO[11:8] = 8 (/9):
++ *   SDR104: bolen 0 -> 180,224 MHz;  SDR50 (ya da SDR104 tuning geri cekilmesi): bolen 1 -> 90,112 MHz.
++ * bus_hz istenen saati (208 / 100 MHz) asmaz -> dw_mmc CLKDIV bypass. UHS disi zamanlamaya donuste bolen 7 (bugunku).
++ */
++#define KK_PPLL0_HZ	1622016000u
++#define KK_UHS_GENCLK	8
++static int kk_ayar_bayrak = -1, kk_ayar_faz = -1, kk_ayar_sayi, kk_uhs_dusus;
++static unsigned int kk_uhs_hz;
++module_param_named(kk_ayar_bayrak, kk_ayar_bayrak, int, 0444);
++module_param_named(kk_ayar_faz, kk_ayar_faz, int, 0444);
++module_param_named(kk_ayar_sayi, kk_ayar_sayi, int, 0444);
++module_param_named(kk_uhs_dusus, kk_uhs_dusus, int, 0444);
++module_param_named(kk_uhs_hz, kk_uhs_hz, uint, 0444);
++
++static bool kk_k3_uhs(unsigned char timing)
++{
++	return timing == MMC_TIMING_UHS_SDR50 || timing == MMC_TIMING_UHS_SDR104;
++}
++
++/* CRG bolenini degistir (kapi; geri okumali). Basarida bus_hz yeni ciu'ya gore. */
++static int kk_k3_bolen(struct dw_mci *host, u32 bolen)
++{
++	struct k3_priv *priv = host->priv;
++	int r;
++
++	if (priv->kk_bolen == bolen)
++		return 0;
++	r = kk_sdio_kapi_ciu_bolen(host->dev, bolen);
++	if (r) {
++		dev_err(host->dev, "kk: sdio: ciu bolen %u -> %u BASARISIZ (%d)\n", priv->kk_bolen, bolen, r);
++		return r;
++	}
++	priv->kk_bolen = bolen;
++	priv->kk_faz = -1;
++	return 0;
++}
++
++static void kk_k3_uhs_saat(struct dw_mci *host, struct mmc_ios *ios)
++{
++	struct k3_priv *priv = host->priv;
++	u32 bolen = ios->timing == MMC_TIMING_UHS_SDR104 ? priv->kk_uhs_bolen : 1;
++
++	if (ios->timing == priv->kk_timing && bolen == priv->kk_bolen)
++		return;	/* ayni saat/zamanlama: ayarlanmis fazi silme */
++	if (kk_k3_bolen(host, bolen))
++		return;	/* saat degismedi; tuning basarisiz olur -> kart birakilir */
++	priv->kk_timing = ios->timing;
++	priv->genclk_div = KK_UHS_GENCLK;
++	dw_mci_hs_set_timing(host, ios->timing, priv->kk_faz);
++	host->bus_hz = KK_PPLL0_HZ / (bolen + 1) / (KK_UHS_GENCLK + 1);
++	host->current_speed = 0;
++	priv->cur_speed = host->bus_hz;
++	kk_uhs_hz = host->bus_hz;
++	dev_info(host->dev, "kk: sdio: UHS %s istek %u Hz -> ciu bolen %u, genclk %u, kart %lu Hz\n",
++		 ios->timing == MMC_TIMING_UHS_SDR104 ? "SDR104" : "SDR50", ios->clock, bolen, KK_UHS_GENCLK,
++		 (unsigned long)host->bus_hz);
++}
++#endif
++
+ static void dw_mci_hi3660_set_ios(struct dw_mci *host, struct mmc_ios *ios)
+ {
+ 	int ret;
+@@ -301,6 +378,20 @@ static void dw_mci_hi3660_set_ios(struct dw_mci *host, struct mmc_ios *ios)
+ 	unsigned long actual;
+ 	struct k3_priv *priv = host->priv;
+ 
++#if IS_ENABLED(CONFIG_KK_SDIO_KAPI_SDIO25)
++	if (priv->ctrl_id == DWMMC_SDIO_ID && ios->clock) {
++		if (kk_k3_uhs(ios->timing)) {
++			kk_k3_uhs_saat(host, ios);
++			return;
++		}
++		if (priv->kk_bolen != 7) {	/* UHS'ten cikis (yeniden tanima): bugunku ciu'ya don */
++			if (kk_k3_bolen(host, 7))
++				return;
++			priv->kk_timing = -1;
++			priv->cur_speed = 0;
++		}
++	}
++#endif
+ 	if (!ios->clock || ios->clock == priv->cur_speed)
+ 		return;
+ 
+@@ -312,8 +403,27 @@ static void dw_mci_hi3660_set_ios(struct dw_mci *host, struct mmc_ios *ios)
+ 	}
+ 	actual = clk_get_rate(host->ciu_clk);
+ 
++	/*
++	 * Kara Kutu G62-2: ciu sabit saatse (DT fixed-clock, set_rate degismez) ve istenen
++	 * saat wanted'a ulasmiyorsa genclk bolucusu (GPIO[11:8], ayni yazmac ve ayni yazma
++	 * sirasi; yalniz alan degeri) ciu/istenen'e dusurulur: 3,2 MHz ciu + 3,2 MHz istek -> 0.
++	 * wanted'a ulasan (gercek) saatte davranis eskisiyle ayni (GENCLK_DIV).
++	 */
++	priv->genclk_div = GENCLK_DIV;
++	/*
++	 * Kara Kutu G74 W1: ciu wanted'tan BUYUKSE de (sabit 202,752 MHz > 25 MHz * 8 = 200 MHz) bolucu
++	 * ciu/istenen'e gore secilir: bus_hz istenen saati ASMAZ. Aksi halde bus_hz = 25,344 MHz > 25 MHz olur,
++	 * dw_mmc CLKDIV=1 (cift bolme) uygular ve kart 12,672 MHz'de kalir (dw_mmc.c:1221-1229).
++	 * 25 MHz istek -> div 8 -> bus_hz 22,528 MHz (bypass). 50 MHz istek -> div 4 -> 40,55 MHz (div 3 -> 50,69 MHz
++	 * 50 MHz'i asar, CLKDIV=1 -> 25,3 MHz'e duser: kullanilmaz). 400 kHz / 3,2 MHz sonuclari ayni (396 kHz / 3,168 MHz).
++	 * Alan 4 bit (GPIO[11:8]): tavan 15. Gercek (ayarlanabilir) saatte actual == wanted: davranis eskisiyle ayni.
++	 */
++	if (actual != wanted && actual >= ios->clock)
++		priv->genclk_div = min_t(unsigned long, FIELD_MAX(GPIO_CLK_DIV_MASK),
++					 DIV_ROUND_UP(actual, ios->clock) - 1);
++
+ 	dw_mci_hs_set_timing(host, ios->timing, -1);
+-	host->bus_hz = actual / (GENCLK_DIV + 1);
++	host->bus_hz = actual / (priv->genclk_div + 1);
+ 	host->current_speed = 0;
+ 	priv->cur_speed = host->bus_hz;
+ }
+@@ -364,6 +474,79 @@ static int dw_mci_get_best_clksmpl(unsigned int sample_flag)
+ 	return middle_range;
+ }
+ 
++#if IS_ENABLED(CONFIG_KK_SDIO_KAPI_SDIO25)
++/*
++ * Kara Kutu G79: SDIO UHS tuning (4.9 libra gibi): faz 0..faz_azami (SDR104 17, SDR50 13), her fazda CMD19; secim en uzun
++ * ARDISIK (dairesel degil) gecen pencerenin ortasi (4.9: bayrak 0x3dfff -> faz 6). Pencere < 4 faz = basarisiz.
++ * SDR104 180 MHz'te basarisizsa: ciu bolen 1 (90 MHz) ile bir kez daha (kayit kk_uhs_dusus); o da olmazsa -EIO (kart birakilir).
++ */
++#define KK_AYAR_PENCERE_EN_AZ	4
++static int kk_k3_pencere(u32 bayrak, int n)
++{
++	int i, bas = -1, en_bas = -1, en_uz = 0;
++
++	for (i = 0; i <= n; i++) {
++		if (i < n && (bayrak & BIT(i))) {
++			if (bas < 0)
++				bas = i;
++		} else if (bas >= 0) {
++			if (i - bas > en_uz) {
++				en_uz = i - bas;
++				en_bas = bas;
++			}
++			bas = -1;
++		}
++	}
++	return en_uz >= KK_AYAR_PENCERE_EN_AZ ? en_bas + en_uz / 2 : -1;
++}
++
++static int kk_k3_sdio_tuning(struct dw_mci_slot *slot, u32 opcode)
++{
++	struct dw_mci *host = slot->host;
++	struct mmc_host *mmc = slot->mmc;
++	struct k3_priv *priv = host->priv;
++	int timing = mmc->ios.timing, n, faz, en;
++	u32 bayrak;
++
++	if (!kk_k3_uhs(timing))
++		return 0;
++	n = hs_timing_cfg[DWMMC_SDIO_ID][timing].smpl_phase_max + 1;
++	for (;;) {
++		bayrak = 0;
++		for (faz = 0; faz < n; faz++) {
++			mci_writel(host, TMOUT, ~0);
++			dw_mci_hs_set_timing(host, timing, faz);
++			if (!mmc_send_tuning(mmc, opcode, NULL))
++				bayrak |= BIT(faz);
++		}
++		kk_ayar_sayi++;
++		kk_ayar_bayrak = bayrak;
++		en = kk_k3_pencere(bayrak, n);
++		dev_info(host->dev, "kk: sdio: tuning %s %lu Hz: bayrak 0x%05x (faz 0..%d) -> %s %d\n",
++			 timing == MMC_TIMING_UHS_SDR104 ? "SDR104" : "SDR50", (unsigned long)host->bus_hz, bayrak, n - 1,
++			 en >= 0 ? "secilen faz" : "BASARISIZ, pencere <", en >= 0 ? en : KK_AYAR_PENCERE_EN_AZ);
++		if (en >= 0)
++			break;
++		if (timing != MMC_TIMING_UHS_SDR104 || priv->kk_uhs_bolen != 0) {
++			kk_ayar_faz = -1;
++			return -EIO;
++		}
++		/* SDR104 180 MHz basarisiz: 90 MHz'e cekil (ayni kart kipi), bir kez daha ayarla */
++		priv->kk_uhs_bolen = 1;
++		kk_uhs_dusus++;
++		dev_warn(host->dev, "kk: sdio: SDR104 180 MHz tuning BASARISIZ -> ciu bolen 1 (90 MHz) ile yeniden\n");
++		if (kk_k3_bolen(host, 1))
++			return -EIO;
++		priv->kk_timing = -1;
++		kk_k3_uhs_saat(host, &mmc->ios);
++	}
++	priv->kk_faz = en;
++	kk_ayar_faz = en;
++	dw_mci_hs_set_timing(host, timing, en);
++	return 0;
++}
++#endif
++
+ static int dw_mci_hi3660_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
+ {
+ 	int i = 0;
+@@ -373,6 +556,10 @@ static int dw_mci_hi3660_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
+ 	u32 tuning_sample_flag = 0;
+ 	int best_clksmpl = 0;
+ 
++#if IS_ENABLED(CONFIG_KK_SDIO_KAPI_SDIO25)
++	if (((struct k3_priv *)host->priv)->ctrl_id == DWMMC_SDIO_ID)
++		return kk_k3_sdio_tuning(slot, opcode);
++#endif
+ 	for (i = 0; i < NUM_PHASES; ++i, ++smpl_phase) {
+ 		smpl_phase %= 32;
+ 
+diff --git a/drivers/mmc/host/dw_mmc.c b/drivers/mmc/host/dw_mmc.c
+index c1f89e415bab80f6cbde8dbcf062abd660643d1a..16479475760b8f7187f70e61da81e7c5e2012e83 100644
+--- a/drivers/mmc/host/dw_mmc.c
++++ b/drivers/mmc/host/dw_mmc.c
+@@ -3031,7 +3031,7 @@ static int dw_mci_init_slot(struct dw_mci *host)
+ 	if (!mmc->ocr_avail)
+ 		mmc->ocr_avail = MMC_VDD_32_33 | MMC_VDD_33_34;
+ 
+-	ret = mmc_of_parse(mmc);
++	ret = kk_dwmmc_no_low_pwr(host, slot, mmc_of_parse(mmc));
+ 	if (ret)
+ 		goto err_host_allocated;
+ 
+@@ -3193,6 +3193,8 @@ static void dw_mci_cmd11_timer(struct timer_list *t)
+ 	queue_work(system_bh_wq, &host->bh_work);
+ }
+ 
++static unsigned long dw_mci_lat_uyari_j;	/* G59-L: son "Unexpected interrupt latency" kaydi (jiffies; 0 = hic) */
++
+ static void dw_mci_cto_timer(struct timer_list *t)
+ {
+ 	struct dw_mci *host = from_timer(host, t, cto_timer);
+@@ -3212,7 +3214,11 @@ static void dw_mci_cto_timer(struct timer_list *t)
+ 	pending = mci_readl(host, MINTSTS); /* read-only mask reg */
+ 	if (pending & (DW_MCI_CMD_ERROR_FLAGS | SDMMC_INT_CMD_DONE)) {
+ 		/* The interrupt should fire; no need to act but we can warn */
+-		dev_warn(host->dev, "Unexpected interrupt latency\n");
++		/* G59-L: yalniz kayit hiz siniri (en cok 300 sn'de 1 satir; davranis ayni, goto exit aynen). Cihazda Wi-Fi SDIO'da 10 dk'da ~14 satir. */
++		if (time_after(jiffies, READ_ONCE(dw_mci_lat_uyari_j) + 300 * HZ) || !READ_ONCE(dw_mci_lat_uyari_j)) {
++			WRITE_ONCE(dw_mci_lat_uyari_j, jiffies ?: 1);
++			dev_warn(host->dev, "Unexpected interrupt latency\n");
++		}
+ 		goto exit;
+ 	}
+ 	if (test_bit(EVENT_CMD_COMPLETE, &host->pending_events)) {
+diff --git a/drivers/mmc/host/dw_mmc.h b/drivers/mmc/host/dw_mmc.h
+index 5463392dc8110541c4fed74d600ab88dbd0faf7d..7847bf268b98cd4abd78559f22d3aa76ab69f4fc 100644
+--- a/drivers/mmc/host/dw_mmc.h
++++ b/drivers/mmc/host/dw_mmc.h
+@@ -616,4 +616,27 @@ struct dw_mci_drv_data {
+ 	u32		(*get_drto_clks)(struct dw_mci *host);
+ 	void		(*hw_reset)(struct dw_mci *host);
+ };
++
++/*
++ * Kara Kutu G51 M2c-B (onay "B"): 4.9 DT'sindeki caps-wifi-no-lowpwr karşılığı. CONFIG_KK_DWMMC_NO_LOW_PWR=y
++ * VE düğümde "karakutu,no-low-pwr" varsa slot DW_MMC_CARD_NO_LOW_PWR bitiyle başlar -> dw_mci_setup_bus() CLKENA'ya
++ * LOW_PWR (b16) koymaz: CLKENA = SDMMC_CLKEN_ENABLE << 0 = 0x00000001 (kart saati boşta durmaz). Seçenek kapalıyken
++ * makro yalnız mmc_of_parse() dönüşünü geçirir (dw_mmc.o G50 ile bayt bayt aynı; satır numaraları değişmez: bu blok
++ * dosyanın sonunda, dw_mmc.c'deki çağrı aynı satırda).
++ */
++#if IS_ENABLED(CONFIG_KK_DWMMC_NO_LOW_PWR)
++#include <linux/of.h>
++static inline int kk_dwmmc_no_low_pwr(struct dw_mci *host, struct dw_mci_slot *slot, int ret)
++{
++	if (!ret && host->dev->of_node && of_property_read_bool(host->dev->of_node, "karakutu,no-low-pwr")) {
++		set_bit(DW_MMC_CARD_NO_LOW_PWR, &slot->flags);
++		dev_info(host->dev,
++			 "kk: dwmmc: LOW_PWR KAPALI (DT karakutu,no-low-pwr; 4.9 caps-wifi-no-lowpwr): CLKENA = 0x%08x (b0 ENABLE=1, b16 LOW_PWR=0)\n",
++			 (u32)(SDMMC_CLKEN_ENABLE << slot->id));
++	}
++	return ret;
++}
++#else
++#define kk_dwmmc_no_low_pwr(host, slot, ret)	(ret)
++#endif
+ #endif /* _DW_MMC_H_ */
+diff --git a/drivers/mmc/host/sdhci-of-dwcmshc.c b/drivers/mmc/host/sdhci-of-dwcmshc.c
+index 4a40a43c3c6d77caf18c2dbfc556691bb4a36108..25cc83d25ca40e0767a0e570ec2fb95aeb92d15c 100644
+--- a/drivers/mmc/host/sdhci-of-dwcmshc.c
++++ b/drivers/mmc/host/sdhci-of-dwcmshc.c
+@@ -1244,6 +1244,355 @@ static const struct dwcmshc_pltfm_data sdhci_dwcmshc_pdata = {
+ 	},
+ };
+ 
++/*
++ * Kara Kutu (G28): HiSilicon Kirin 710 eMMC denetleyicisi (vendor 4.9 "sdhci-mshc" Libra; DWC MSHC).
++ * 4.9 her RESET_ALL'dan sonra sdhci_mshc_select_card_type() ile şu üç üretici yazmacını ayarlıyor;
++ * aynısı burada. Temkinli mod: legacy/HS (<= 52 MHz) SDR; HS200/HS400/DDR, UHS ve donanım reset'i
++ * kapalı; boot bölümlerine erişim yok (BOOTPART_NOACC).
++ *
++ * G30: 4.9 sdhci_mshc_config_strobe_clk() taşındı. mmc_sys (DT reg[2], 0xff3e2000) EMMC_SYS_CTRL0
++ * bit0 GT_STROBE_RX_CLK: HS400'de 0, diğer tüm zamanlamalarda 1. 4.9'daki gibi set_uhs_signaling'in
++ * başında, sdhci_set_ios kart saatini (CLOCK_CARD_EN) kapattıktan sonra ve set_clock ile açmadan önce
++ * yazılır; yalnız bu bit oku-değiştir-yaz. Combo PHY (DT reg[1], 0xff3e1000) yalnız okunur (probe
++ * dökümü). SCTRL'e (IP/PHY reset, saat kapısı) dokunulmaz.
++ */
++#define KK_MSHC_CTRL_R		0x8	/* vendor area1 + */
++#define KK_CMD_CONFLICT_CHECK	BIT(0)
++#define KK_SW_CG_DIS		BIT(4)
++#define KK_ACCESS_ALL_REGION	BIT(5)
++#define KK_MBIU_CTRL		0x10
++#define KK_WRITE_OSRC_LMT_MASK	(0x7 << 24)
++#define KK_WRITE_OSRC_LMT	(0x3 << 24)
++#define KK_EMMC_CTRL_R		0x2c	/* vendor area1 + ; bit8 ENH_STROBE_ENABLE */
++#define KK_AT_CTRL_R		0x40	/* vendor area1 + ; bit4 SW_TUNE_EN */
++#define KK_AT_STAT_R		0x44	/* vendor area1 + ; [7:0] CENTER_PH_CODE */
++
++/* mmc_sys (4.9 sdhci-dwc-mshc.h) */
++#define KK_SYS_CTRL0		0x00
++#define KK_GT_STROBE_RX_CLK	BIT(0)
++#define KK_SYS_CTRL1		0x04	/* bit0 CRESETN_RX, bit8 TUNING_SEL, bit9 TUNING_EXTEND */
++#define KK_SYS_MTCMOS_EN	0x08
++#define KK_SYS_MTCMOS_ACK	0x0c
++#define KK_SYS_LHEN_IN		0x18
++#define KK_SYS_LHEN_INB		0x1c
++#define KK_SYS_PHY_ISOEN	0x20
++#define KK_SYS_CRG_CFG1		0x2c
++#define KK_GT_PCLK_EMMC_PHY	BIT(3)
++
++/* combo PHY (4.9 sdhci-dwc-mshc.h) */
++#define KK_PHY_PHYINITCTRL	0x004
++#define KK_PHY_PHYINITSTAT	0x008
++#define KK_PHY_IMPCTRL		0x024
++#define KK_PHY_IMPSTATUS	0x028
++#define KK_PHY_CMD_DLY_CTRL	0x230
++#define KK_PHY_DATENA_DLY	0x23c
++#define KK_PHY_PHYCTRL2		0x248
++#define KK_PHY_DLY_CTL		0x250
++#define KK_PHY_DLY_CTL1		0x254
++#define KK_PHY_DLY_CTL2		0x258
++#define KK_PHY_IOCTL_PUPD	0x260
++#define KK_PHY_IOCTL_RONSEL_1	0x264
++#define KK_PHY_IOCTL_RONSEL_2	0x268
++#define KK_PHY_IOCTL_IOE	0x26c
++
++struct kk_kirin710_priv {
++	void __iomem *phy;	/* yalnız okunur */
++	void __iomem *sys;	/* yalnız KK_SYS_CTRL0 bit0 yazılır */
++};
++
++/* Yalnız okuma: denetleyici standart + vendor + mmc_sys (+ PHY, APB saati açıksa). */
++static void kk_kirin710_dump(struct sdhci_host *host, struct kk_kirin710_priv *k, const char *ne)
++{
++	struct device *dev = mmc_dev(host->mmc);
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct dwcmshc_priv *priv = sdhci_pltfm_priv(pltfm_host);
++	int a1 = priv->vendor_specific_area1;
++	u32 crg;
++
++	dev_info(dev, "kk: dokum[%s] std: PSTATE=0x%08x HCTL=0x%02x CLK=0x%04x HC2=0x%04x\n", ne,
++		 sdhci_readl(host, SDHCI_PRESENT_STATE), sdhci_readb(host, SDHCI_HOST_CONTROL),
++		 sdhci_readw(host, SDHCI_CLOCK_CONTROL), sdhci_readw(host, SDHCI_HOST_CONTROL2));
++	if (a1)
++		dev_info(dev, "kk: dokum[%s] vendor(0x%x): MSHC_CTRL=0x%02x MBIU=0x%08x EMMC_CTRL=0x%04x AT_CTRL=0x%08x AT_STAT=0x%08x\n",
++			 ne, a1, sdhci_readb(host, a1 + KK_MSHC_CTRL_R),
++			 sdhci_readl(host, a1 + KK_MBIU_CTRL),
++			 sdhci_readw(host, a1 + KK_EMMC_CTRL_R),
++			 sdhci_readl(host, a1 + KK_AT_CTRL_R),
++			 sdhci_readl(host, a1 + KK_AT_STAT_R));
++	if (!k)
++		return;
++	crg = readl(k->sys + KK_SYS_CRG_CFG1);
++	dev_info(dev, "kk: dokum[%s] sys: CTRL0=0x%08x CTRL1=0x%08x MTCMOS_EN=0x%08x MTCMOS_ACK=0x%08x LHEN_IN=0x%08x LHEN_INB=0x%08x ISOEN=0x%08x CRG_CFG1=0x%08x\n",
++		 ne, readl(k->sys + KK_SYS_CTRL0), readl(k->sys + KK_SYS_CTRL1),
++		 readl(k->sys + KK_SYS_MTCMOS_EN), readl(k->sys + KK_SYS_MTCMOS_ACK),
++		 readl(k->sys + KK_SYS_LHEN_IN), readl(k->sys + KK_SYS_LHEN_INB),
++		 readl(k->sys + KK_SYS_PHY_ISOEN), crg);
++	if (!(crg & KK_GT_PCLK_EMMC_PHY)) {
++		dev_info(dev, "kk: dokum[%s] phy: APB saati kapali gorunuyor (CRG_CFG1 bit3=0), okunmadi\n", ne);
++		return;
++	}
++	dev_info(dev, "kk: dokum[%s] phy: INITCTRL=0x%08x INITSTAT=0x%08x IMPCTRL=0x%08x IMPSTAT=0x%08x CMD_DLY=0x%08x DATENA_DLY=0x%08x PHYCTRL2=0x%08x\n",
++		 ne, readl(k->phy + KK_PHY_PHYINITCTRL), readl(k->phy + KK_PHY_PHYINITSTAT),
++		 readl(k->phy + KK_PHY_IMPCTRL), readl(k->phy + KK_PHY_IMPSTATUS),
++		 readl(k->phy + KK_PHY_CMD_DLY_CTRL), readl(k->phy + KK_PHY_DATENA_DLY),
++		 readl(k->phy + KK_PHY_PHYCTRL2));
++	dev_info(dev, "kk: dokum[%s] phy: DLY_CTL=0x%08x DLY_CTL1=0x%08x DLY_CTL2=0x%08x PUPD=0x%08x RONSEL1=0x%08x RONSEL2=0x%08x IOE=0x%08x\n",
++		 ne, readl(k->phy + KK_PHY_DLY_CTL), readl(k->phy + KK_PHY_DLY_CTL1),
++		 readl(k->phy + KK_PHY_DLY_CTL2), readl(k->phy + KK_PHY_IOCTL_PUPD),
++		 readl(k->phy + KK_PHY_IOCTL_RONSEL_1), readl(k->phy + KK_PHY_IOCTL_RONSEL_2),
++		 readl(k->phy + KK_PHY_IOCTL_IOE));
++}
++
++static void dwcmshc_kirin710_reset(struct sdhci_host *host, u8 mask)
++{
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct dwcmshc_priv *priv = sdhci_pltfm_priv(pltfm_host);
++	int a1 = priv->vendor_specific_area1;
++	u16 e;
++	u8 m;
++	u32 b;
++
++	dwcmshc_reset(host, mask);
++	if (!(mask & SDHCI_RESET_ALL) || !a1)
++		return;
++
++	/* G30 teşhis: RESET_ALL'ın vendor alanını sıfırlayıp sıfırlamadığını görmek için (yalnız okuma). */
++	kk_kirin710_dump(host, priv->priv, "reset sonrasi");
++
++	e = sdhci_readw(host, a1 + DWCMSHC_EMMC_CONTROL);
++	sdhci_writew(host, e | DWCMSHC_CARD_IS_EMMC, a1 + DWCMSHC_EMMC_CONTROL);
++	m = sdhci_readb(host, a1 + KK_MSHC_CTRL_R);
++	m &= ~KK_CMD_CONFLICT_CHECK;
++	m |= KK_SW_CG_DIS | KK_ACCESS_ALL_REGION;
++	sdhci_writeb(host, m, a1 + KK_MSHC_CTRL_R);
++	b = sdhci_readl(host, a1 + KK_MBIU_CTRL);
++	b = (b & ~KK_WRITE_OSRC_LMT_MASK) | KK_WRITE_OSRC_LMT;
++	sdhci_writel(host, b, a1 + KK_MBIU_CTRL);
++}
++
++/* 4.9 sdhci_mshc_config_strobe_clk() (yalnız strobe kapısı kısmı) + sdhci_mshc_set_uhs_signaling() sırası. */
++static void dwcmshc_kirin710_set_uhs_signaling(struct sdhci_host *host, unsigned int timing)
++{
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct dwcmshc_priv *priv = sdhci_pltfm_priv(pltfm_host);
++	struct kk_kirin710_priv *k = priv->priv;
++	u32 once, yeni;
++
++	if (k) {
++		once = readl(k->sys + KK_SYS_CTRL0);
++		if (timing == MMC_TIMING_MMC_HS400)
++			yeni = once & ~KK_GT_STROBE_RX_CLK;
++		else
++			yeni = once | KK_GT_STROBE_RX_CLK;
++		writel(yeni, k->sys + KK_SYS_CTRL0);
++		dev_info(mmc_dev(host->mmc),
++			 "kk: strobe kapisi (zamanlama %u): CTRL0 0x%08x -> 0x%08x, geri okunan 0x%08x\n",
++			 timing, once, yeni, readl(k->sys + KK_SYS_CTRL0));
++	}
++	/* 4.9'daki INV_DATA (HC2 bit9) yalnız DDR52/HS400'de; bu zamanlamalar burada kapalı. */
++	dwcmshc_set_uhs_signaling(host, timing);
++}
++
++static const struct sdhci_ops sdhci_dwcmshc_kirin710_ops = {
++	.set_clock		= sdhci_set_clock,
++	.set_bus_width		= sdhci_set_bus_width,
++	.set_uhs_signaling	= dwcmshc_kirin710_set_uhs_signaling,
++	.get_max_clock		= dwcmshc_get_max_clock,
++	.reset			= dwcmshc_kirin710_reset,
++	.adma_write_desc	= dwcmshc_adma_write_desc,
++	.irq			= dwcmshc_cqe_irq_handler,
++};
++
++/*
++ * G34: HS200 tuning — 4.9 sdhci_execute_tuning() (standart SDHCI tuning) + sdhci_mshc_soft_tuning() taşıması.
++ * 4.9 akışı: önce standart tuning; ardından HER DURUMDA yazılım tuning'i (64 faz, her fazda CMD21). Standart tuning
++ * başarısızsa yazılımın en iyi fazı, başarılıysa donanımın bulduğu faz (AT_STAT CENTER_PH_CODE) kullanılır.
++ * Faz ayarı: sys CTRL1 TUNING_SEL/EXTEND (faz < 64 -> ikisi 0) + vendor AT_STAT[7:0]; SW_TUNE_EN yazılım tuning'i
++ * boyunca açık. Tek sapma: 4.9 memcmp(..., sizeof(blksz)) desenin yalnız 4 baytını karşılaştırıyordu; burada
++ * mmc_send_tuning() bloğun TAMAMINI karşılaştırır (daha katı). CMD21'ler mmc core filtresinden geçer (katı modda
++ * yalnız okuma, arg 0). kk_tuning_hata=1 (sınama) tuning'i zorla başarısız yapar -> mmc core HS200'ü bırakır.
++ */
++static bool kk_tuning_hata;
++module_param(kk_tuning_hata, bool, 0644);
++MODULE_PARM_DESC(kk_tuning_hata, "Kara Kutu G34 sinama: HS200 tuning'ini zorla basarisiz yap (HS'ye geri dusus)");
++
++#define KK_SYS_TUNING_SEL	BIT(8)
++#define KK_SYS_TUNING_EXTEND	BIT(9)
++#define KK_SW_TUNE_EN		BIT(4)
++#define KK_CENTER_PH_MASK	0xff
++#define KK_TUNING_LOOP		64	/* 4.9 TUNING_LOOP_64 (tuning_128_flag yok) */
++#define KK_TUNING_MIN_CONT	20	/* 4.9 TUNING_MIN_CONTINUOUS */
++
++/* 4.9 sdhci_mshc_set_tuning_phase(); SW_TUNE_EN yazılım tuning'i sırasında dışarıda açık tutulur. */
++static void kk_set_tuning_phase(struct sdhci_host *host, struct kk_kirin710_priv *k, int a1, u32 val)
++{
++	u32 r = readl(k->sys + KK_SYS_CTRL1);
++
++	if (val >= KK_TUNING_LOOP) {
++		val -= KK_TUNING_LOOP;
++		r |= KK_SYS_TUNING_EXTEND | KK_SYS_TUNING_SEL;
++	} else {
++		r &= ~(KK_SYS_TUNING_EXTEND | KK_SYS_TUNING_SEL);
++	}
++	writel(r, k->sys + KK_SYS_CTRL1);
++	r = sdhci_readl(host, a1 + KK_AT_STAT_R);
++	r = (r & ~KK_CENTER_PH_MASK) | val;
++	sdhci_writel(host, r, a1 + KK_AT_STAT_R);
++}
++
++/* 4.9 sdhci_mshc_find_best_phase(): en uzun ardışık geçen pencerenin ortası (bit0 ve bit63 geçtiyse sarmalı). */
++static int kk_find_best_phase(struct device *dev, u64 rec)
++{
++	u32 loop = 0, max_loop = KK_TUNING_LOOP, max_len = 0, cur_len = 0, max_start = 0, cur_start = 0;
++	u64 r = rec;
++	int best;
++
++	if ((r & 0x1) && (r & ((u64)1 << 63)))
++		max_loop = KK_TUNING_LOOP * 2;
++	do {
++		if (r & 0x1) {
++			if (!cur_len)
++				cur_start = loop;
++			cur_len++;
++			if (loop == max_loop - 1 && cur_len > max_len) {
++				max_len = cur_len;
++				max_start = cur_start;
++			}
++		} else if (cur_len) {
++			if (cur_len > max_len) {
++				max_len = cur_len;
++				max_start = cur_start;
++			}
++			cur_len = 0;
++		}
++		loop++;
++		r = (r >> 1) | (r << 63);	/* 4.9 cror(data, 1) */
++	} while (loop < max_loop);
++	if (!max_len)
++		return -1;
++	if (max_len < KK_TUNING_MIN_CONT)
++		dev_info(dev, "kk: hs200 tuning: en uzun pencere %u < %u\n", max_len, KK_TUNING_MIN_CONT);
++	if (max_len > KK_TUNING_LOOP)
++		max_len = KK_TUNING_LOOP;
++	best = max_start + max_len / 2;
++	if (best >= KK_TUNING_LOOP)
++		best -= KK_TUNING_LOOP;
++	return best;
++}
++
++/* 4.9 sdhci_mshc_soft_tuning(host, opcode, set) */
++static int kk_kirin710_soft_tuning(struct sdhci_host *host, u32 opcode, bool set)
++{
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct dwcmshc_priv *priv = sdhci_pltfm_priv(pltfm_host);
++	struct kk_kirin710_priv *k = priv->priv;
++	struct device *dev = mmc_dev(host->mmc);
++	int a1 = priv->vendor_specific_area1, best, gecen = 0, ret = 0;
++	u32 hw_phase, i;
++	u64 rec = 0;
++	u16 r16;
++
++	hw_phase = sdhci_readl(host, a1 + KK_AT_STAT_R) & KK_CENTER_PH_MASK;
++	r16 = sdhci_readw(host, SDHCI_HOST_CONTROL2);
++	sdhci_writew(host, r16 & ~SDHCI_CTRL_TUNED_CLK, SDHCI_HOST_CONTROL2);
++	r16 = sdhci_readw(host, a1 + KK_AT_CTRL_R);
++	sdhci_writew(host, r16 | KK_SW_TUNE_EN, a1 + KK_AT_CTRL_R);
++	kk_set_tuning_phase(host, k, a1, 0);
++	for (i = 0; i < KK_TUNING_LOOP; i++) {
++		if (!mmc_send_tuning(host->mmc, opcode, NULL)) {
++			rec |= (u64)1 << i;
++			gecen++;
++		}
++		kk_set_tuning_phase(host, k, a1, i + 1);	/* 4.9 add_tuning_phase: sayaç++ sonra ayarla */
++	}
++	best = kk_find_best_phase(dev, rec);
++	if (best < 0) {
++		dev_warn(dev, "kk: hs200 tuning: hicbir faz gecmedi (kayit 0x%016llx)\n", rec);
++		ret = -EIO;
++		goto bitir;
++	}
++	if (set) {
++		kk_set_tuning_phase(host, k, a1, best);
++	} else {
++		kk_set_tuning_phase(host, k, a1, hw_phase);
++	}
++	dev_info(dev, "kk: hs200 tuning: yazilim kaydi=0x%016llx (%d/%u faz gecti), yazilim en iyi=%d, donanim fazi=%u -> kullanilan=%u (%s)\n",
++		 rec, gecen, KK_TUNING_LOOP, best, hw_phase, set ? best : hw_phase,
++		 set ? "standart tuning basarisiz: yazilim fazi" : "standart tuning fazi");
++bitir:
++	r16 = sdhci_readw(host, a1 + KK_AT_CTRL_R);
++	sdhci_writew(host, r16 & ~KK_SW_TUNE_EN, a1 + KK_AT_CTRL_R);
++	r16 = sdhci_readw(host, SDHCI_HOST_CONTROL2);
++	sdhci_writew(host, r16 | SDHCI_CTRL_TUNED_CLK, SDHCI_HOST_CONTROL2);
++	sdhci_writew(host, SDHCI_MAKE_BLKSZ(SDHCI_DEFAULT_BOUNDARY_ARG, 512), SDHCI_BLOCK_SIZE);
++	return ret;
++}
++
++static int dwcmshc_kirin710_execute_tuning(struct mmc_host *mmc, u32 opcode)
++{
++	struct sdhci_host *host = mmc_priv(mmc);
++	struct device *dev = mmc_dev(mmc);
++	bool hw_ok;
++	int err;
++
++	if (kk_tuning_hata) {
++		dev_warn(dev, "kk: hs200 tuning ZORLA basarisiz (kk_tuning_hata=1, sinama)\n");
++		return -EIO;
++	}
++	err = sdhci_execute_tuning(mmc, opcode);	/* 4.9 ile aynı standart SDHCI tuning */
++	hw_ok = !err && !host->tuning_err && (sdhci_readw(host, SDHCI_HOST_CONTROL2) & SDHCI_CTRL_TUNED_CLK);
++	dev_info(dev, "kk: hs200 standart tuning: err=%d tuning_err=%d TUNED_CLK=%d -> %s\n", err, host->tuning_err,
++		 !!(sdhci_readw(host, SDHCI_HOST_CONTROL2) & SDHCI_CTRL_TUNED_CLK), hw_ok ? "basarili" : "basarisiz");
++	return kk_kirin710_soft_tuning(host, opcode, !hw_ok);
++}
++
++/* sdhci_setup_host()'tan (ilk RESET_ALL'dan) önce çağrılır: bölgeleri eşle, hiçbir şey yazmadan dök. */
++static int dwcmshc_kirin710_init(struct device *dev, struct sdhci_host *host,
++				 struct dwcmshc_priv *dwc_priv)
++{
++	struct platform_device *pdev = to_platform_device(dev);
++	struct kk_kirin710_priv *k;
++
++	k = devm_kzalloc(dev, sizeof(*k), GFP_KERNEL);
++	if (!k)
++		return -ENOMEM;
++	k->phy = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(k->phy))
++		return dev_err_probe(dev, PTR_ERR(k->phy), "kk: combo PHY (reg[1]) eslenemedi\n");
++	k->sys = devm_platform_ioremap_resource(pdev, 2);
++	if (IS_ERR(k->sys))
++		return dev_err_probe(dev, PTR_ERR(k->sys), "kk: mmc_sys (reg[2]) eslenemedi\n");
++
++	kk_kirin710_dump(host, k, "probe, degisiklik oncesi");
++	dwc_priv->priv = k;
++	host->mmc_host_ops.execute_tuning = dwcmshc_kirin710_execute_tuning;	/* G34 */
++	return 0;
++}
++
++static void dwcmshc_kirin710_postinit(struct sdhci_host *host, struct dwcmshc_priv *dwc_priv)
++{
++	struct mmc_host *mmc = host->mmc;
++
++	mmc->caps &= ~(MMC_CAP_UHS | MMC_CAP_1_8V_DDR | MMC_CAP_3_3V_DDR | MMC_CAP_HW_RESET);
++	/* G34: HS200 (yalnız 1.8 V, DT "mmc-hs200-1_8v") açık; HS200 1.2 V, HS400/ES, CQE kapalı. */
++	mmc->caps2 &= ~(MMC_CAP2_HS200_1_2V_SDR | MMC_CAP2_HS400 | MMC_CAP2_HS400_ES | MMC_CAP2_CQE);
++	mmc->caps2 |= MMC_CAP2_BOOTPART_NOACC;
++	dev_info(mmc_dev(mmc), "kk: kirin710 eMMC: HS200(1.8V)=%d, f_max=%u Hz, area1=0x%x, salt okuma, kk_tuning_hata=%d\n",
++		 !!(mmc->caps2 & MMC_CAP2_HS200_1_8V_SDR), mmc->f_max, dwc_priv->vendor_specific_area1, kk_tuning_hata);
++	/* G30: sdhci_setup_host sonrası (RESET_ALL'lar yapılmış, kart komutu yok) — yalnız okuma. */
++	kk_kirin710_dump(host, dwc_priv->priv, "kurulum sonrasi");
++}
++
++static const struct dwcmshc_pltfm_data sdhci_dwcmshc_kirin710_pdata = {
++	.pdata = {
++		.ops = &sdhci_dwcmshc_kirin710_ops,
++		.quirks = SDHCI_QUIRK_CAP_CLOCK_BASE_BROKEN,
++		.quirks2 = SDHCI_QUIRK2_PRESET_VALUE_BROKEN | SDHCI_QUIRK2_BROKEN_DDR50,	/* G34: BROKEN_HS200 kaldırıldı */
++	},
++	.init = dwcmshc_kirin710_init,
++	.postinit = dwcmshc_kirin710_postinit,
++};
++
+ #ifdef CONFIG_ACPI
+ static const struct dwcmshc_pltfm_data sdhci_dwcmshc_bf3_pdata = {
+ 	.pdata = {
+@@ -1385,6 +1734,10 @@ static const struct of_device_id sdhci_dwcmshc_dt_ids[] = {
+ 		.compatible = "rockchip,rk3568-dwcmshc",
+ 		.data = &sdhci_dwcmshc_rk35xx_pdata,
+ 	},
++	{
++		.compatible = "hisilicon,kirin710-dwcmshc",
++		.data = &sdhci_dwcmshc_kirin710_pdata,
++	},
+ 	{
+ 		.compatible = "snps,dwcmshc-sdhci",
+ 		.data = &sdhci_dwcmshc_pdata,
+diff --git a/include/linux/mmc/card.h b/include/linux/mmc/card.h
+index 97e42b918412c395eba98df636bbd8e9bb2fea01..2d2adadb83000f1d7f3b4de3c998830c38320c0d 100644
+--- a/include/linux/mmc/card.h
++++ b/include/linux/mmc/card.h
+@@ -51,6 +51,7 @@ struct mmc_ext_csd {
+ 	u8			rel_param;
+ 	bool			enhanced_rpmb_supported;
+ 	u8			part_config;
++	u8			kk_raw_part_config;	/* Kara Kutu: EXT_CSD[179] kartta okunduğu hâli */
+ 	u8			cache_ctrl;
+ 	u8			rst_n_function;
+ 	unsigned int		part_time;		/* Units: ms */
+diff --git a/include/linux/mmc/host.h b/include/linux/mmc/host.h
+index 68068ba57569452c58287194854d6030eca355b6..8cf5c0c9ba2f56d1b176758b7cef89bf8f6ac7f4 100644
+--- a/include/linux/mmc/host.h
++++ b/include/linux/mmc/host.h
+@@ -422,6 +422,29 @@ struct mmc_host {
+ 	spinlock_t		lock;		/* lock for claim and bus ops */
+ 
+ 	struct mmc_ios		ios;		/* current io bus settings */
++	/* Kara Kutu (G28): eMMC yazma engeli durumu (core.c kk_mmc_filtre, mmc_ops.c __mmc_switch) */
++	u32			kk_switch_arg;	/* __mmc_switch'in onayladığı tek CMD6 argümanı */
++	bool			kk_switch_ok;
++	bool			kk_app_cmd;	/* önceki komut CMD55 (APP_CMD) idi */
++	unsigned int		kk_blocked;	/* reddedilen istek sayısı */
++	bool			kk_strict;	/* G29: katı mod (no-sd ya da kart eMMC); hiç kapanmaz */
++	bool			kk_sdio;	/* G44: SDIO-yalnız host (core.c kk_mmc_kip); katı mod her zaman önce gelir */
++	/* G79 Wi-Fi-2: SDIO kipi (sdio.c kk_sdio_kip_uygula). DT'nin caps/f_max'i ilk mmc_attach_sdio'da bir kez saklanır,
++	 * her attach'ta oradan yeniden kurulur (kip 0 = DT aynen). */
++	bool			kk_dt_kayit;
++	u32			kk_dt_caps;
++	u32			kk_dt_f_max;
++#ifdef CONFIG_KK_EMMC_YAZMA
++	/* G46 (G45 tasarımı): eMMC yazma penceresi, sektör [kk_yaz_bas, kk_yaz_son). Yalnız katı + DT "no-sd"
++	 * host'ta (QEMU sınama derlemesinde SD host'ta da), mmc_start_host'ta DT "karakutu,yazma-araligi"ndan
++	 * bir kez okunur (core.c), sonra değişmez. kk_yaz_son == 0: pencere tanımsız = bugünkü davranış.
++	 * kk_yaz_acik yalnız block.c kk_blk_yazma_ac() ile true olur; kk_yaz_kilit bir kez true olunca
++	 * bu açılışta pencere bir daha açılmaz. G44 SDIO-yalnız host'ta tanımsız kalır. */
++	u64			kk_yaz_bas;
++	u64			kk_yaz_son;
++	bool			kk_yaz_acik;
++	bool			kk_yaz_kilit;
++#endif
+ 
+ 	bool			claimed;	/* host exclusively claimed */
+ 
+@@ -520,6 +543,9 @@ void mmc_free_host(struct mmc_host *);
+ void mmc_of_parse_clk_phase(struct device *dev,
+ 			    struct mmc_clk_phase_map *map);
+ int mmc_of_parse(struct mmc_host *host);
++int kk_sdio_etkin_oku(void);	/* Kara Kutu G79: drivers/mmc/core/sdio.c, etkin SDIO kipi (0/1/2) */
++/* Kara Kutu G79: drivers/misc/kk-sdio-kapi.c, SDIO ciu boleni (CRG CLKDIV6[3:0]: 0, 1, 7); yalniz kapinin dwmmc2 aygiti */
++int kk_sdio_kapi_ciu_bolen(struct device *dwmmc, unsigned int bolen);
+ int mmc_of_parse_voltage(struct mmc_host *host, u32 *mask);
+ 
+ static inline void *mmc_priv(struct mmc_host *host)

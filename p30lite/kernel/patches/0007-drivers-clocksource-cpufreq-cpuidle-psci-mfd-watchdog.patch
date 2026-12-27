@@ -1,0 +1,933 @@
+diff --git a/drivers/clocksource/timer-sp804.c b/drivers/clocksource/timer-sp804.c
+index cd1916c0532507fb3ce7a11bfab4815906e326d5..10e787199f54c24c314af4b8f644ca0b9420fe4a 100644
+--- a/drivers/clocksource/timer-sp804.c
++++ b/drivers/clocksource/timer-sp804.c
+@@ -248,6 +248,95 @@ static void __init sp804_clkevt_init(struct sp804_timer *timer, void __iomem *ba
+ 	}
+ }
+ 
++/*
++ * Kara Kutu G150 Asama 0: yazmadan once salt okuma denetimi (yalniz karakutu,asama0-denetle
++ * tasiyan DT dugumunde). SCTRL/PMIC/LPM3'e HIC YAZMAZ; saat kapisi kapali, reset etkin,
++ * mux 32 764 Hz disi, PrimeCell ID gecersiz veya TIMER1/2 CTRL etkin biti (bit 7) 1 ise
++ * (baska kullanici etkin) SIFIR yazmayla durur.
++ */
++#define KK_SC_PERCLKEN0		0x168
++#define KK_SC_PERSTAT0		0x16c
++#define KK_SC_PERRSTSTAT0	0x208
++#define KK_SC_TIMERCTRL0	0x3c0
++#define KK_SC_TIMER0_CLK_MASK	0x18	/* b3 st_pclk_timer0 + b4 st_clk_timer0 */
++#define KK_SC_TIMER0_RST_BIT	BIT(3)	/* b3 ip_prst_timer0 */
++#define KK_SC_TIMER0_MUX_MASK	0x3c	/* b2..5 timer0_A/B_en_ov/sel: 0 = clkin_ref (32764 Hz) */
++
++static int __init kk_sp804_asama0_denetle(struct device_node *np, void __iomem *base,
++					  struct sp804_timer *timer)
++{
++	struct device_node *sc_np;
++	void __iomem *sc;
++	u32 clken0, stat0, rst0, mux0;
++	u32 pid = 0, cid = 0;
++	u32 t1_ctrl, t1_load, t1_val, t2_ctrl, t2_load, t2_val;
++	int i;
++
++	if (!of_property_read_bool(np, "karakutu,asama0-denetle"))
++		return 0;
++
++	sc_np = of_parse_phandle(np, "karakutu,sctrl", 0);
++	if (!sc_np) {
++		pr_err("kk: sp804: asama0 DUR: karakutu,sctrl phandle yok (YAZMA YAPILMADI)\n");
++		return -ENODEV;
++	}
++	sc = of_iomap(sc_np, 0);
++	of_node_put(sc_np);
++	if (!sc) {
++		pr_err("kk: sp804: asama0 DUR: sctrl iomap basarisiz (YAZMA YAPILMADI)\n");
++		return -ENOMEM;
++	}
++
++	clken0 = readl(sc + KK_SC_PERCLKEN0);
++	stat0  = readl(sc + KK_SC_PERSTAT0);
++	rst0   = readl(sc + KK_SC_PERRSTSTAT0);
++	mux0   = readl(sc + KK_SC_TIMERCTRL0);
++	iounmap(sc);
++
++	if ((stat0 & KK_SC_TIMER0_CLK_MASK) != KK_SC_TIMER0_CLK_MASK) {
++		pr_err("kk: sp804: asama0 DUR: saat kapisi kapali (perclken0=0x%08x perstat0=0x%08x rst0=0x%08x mux0=0x%08x); YAZMA YAPILMADI\n",
++		       clken0, stat0, rst0, mux0);
++		return -ENODEV;
++	}
++	if (rst0 & KK_SC_TIMER0_RST_BIT) {
++		pr_err("kk: sp804: asama0 DUR: timer0 reset altinda (rst0=0x%08x); YAZMA YAPILMADI\n", rst0);
++		return -ENODEV;
++	}
++	if (mux0 & KK_SC_TIMER0_MUX_MASK) {
++		pr_err("kk: sp804: asama0 DUR: timer0 mux 32kHz degil (mux0=0x%08x); YAZMA YAPILMADI\n", mux0);
++		return -EINVAL;
++	}
++
++	for (i = 0; i < 4; i++) {
++		pid |= (readl(base + 0xfe0 + i * 4) & 0xff) << (i * 8);
++		cid |= (readl(base + 0xff0 + i * 4) & 0xff) << (i * 8);
++	}
++	t1_load = readl(base + timer->timer_base[0] + timer->load);
++	t1_val  = readl(base + timer->timer_base[0] + timer->value);
++	t1_ctrl = readl(base + timer->timer_base[0] + timer->ctrl);
++	t2_load = readl(base + timer->timer_base[1] + timer->load);
++	t2_val  = readl(base + timer->timer_base[1] + timer->value);
++	t2_ctrl = readl(base + timer->timer_base[1] + timer->ctrl);
++
++	pr_info("kk: sp804: asama0 perclken0=0x%08x perstat0=0x%08x rst0=0x%08x mux0=0x%08x pid=0x%08x cid=0x%08x t1(ctrl=0x%08x load=0x%08x val=0x%08x) t2(ctrl=0x%08x load=0x%08x val=0x%08x)\n",
++		clken0, stat0, rst0, mux0, pid, cid,
++		t1_ctrl, t1_load, t1_val, t2_ctrl, t2_load, t2_val);
++
++	if (cid != 0xb105f00d) {
++		pr_err("kk: sp804: asama0 DUR: PrimeCell ID gecersiz (cid=0x%08x pid=0x%08x); YAZMA YAPILMADI\n",
++		       cid, pid);
++		return -ENODEV;
++	}
++	if ((t1_ctrl & TIMER_CTRL_ENABLE) || (t2_ctrl & TIMER_CTRL_ENABLE)) {
++		pr_err("kk: sp804: asama0 DUR: baska kullanici etkin (t1_ctrl=0x%08x t2_ctrl=0x%08x); YAZMA YAPILMADI\n",
++		       t1_ctrl, t2_ctrl);
++		return -EBUSY;
++	}
++
++	pr_info("kk: sp804: asama0 GECTI (bosta, saat kapisi acik, 32764 Hz, PrimeCell OK)\n");
++	return 0;
++}
++
+ static int __init sp804_of_init(struct device_node *np, struct sp804_timer *timer)
+ {
+ 	static bool initialized = false;
+@@ -268,6 +357,10 @@ static int __init sp804_of_init(struct device_node *np, struct sp804_timer *time
+ 	if (!base)
+ 		return -ENXIO;
+ 
++	ret = kk_sp804_asama0_denetle(np, base, timer);
++	if (ret)
++		goto err;
++
+ 	timer1_base = base + timer->timer_base[0];
+ 	timer2_base = base + timer->timer_base[1];
+ 
+diff --git a/drivers/cpufreq/Kconfig b/drivers/cpufreq/Kconfig
+index 42cb32e928a62be5813d84000424bc8a338a5510..ca2025be08a9637dfc6b8faf63986c3fdaf17b7c 100644
+--- a/drivers/cpufreq/Kconfig
++++ b/drivers/cpufreq/Kconfig
+@@ -227,6 +227,14 @@ config CPUFREQ_DT_PLATDEV
+ 
+ 	  If in doubt, say N.
+ 
++config KK_KIRIN710_CPUFREQ
++	bool "Kara Kutu: Kirin 710 hw_vote cpufreq (exact 4.9 vote mechanism)"
++	depends on OF && MFD_SYSCON
++	help
++	  Kara Kutu (G36): writes the CPU cluster frequency vote (MHz/16) to the
++	  PMCTRL hw_vote registers exactly like the vendor 4.9 kernel (vote-src-1
++	  only; never the GPU vote) and reads the LPM3 result register back.
++
+ if X86
+ source "drivers/cpufreq/Kconfig.x86"
+ endif
+diff --git a/drivers/cpufreq/Makefile b/drivers/cpufreq/Makefile
+index 0f184031dd123ce6ebc0525aafba9bb45223883e..52e701e8dc28ac84ce274037141871ab5a1b631d 100644
+--- a/drivers/cpufreq/Makefile
++++ b/drivers/cpufreq/Makefile
+@@ -16,6 +16,7 @@ obj-$(CONFIG_CPU_FREQ_GOV_ATTR_SET)	+= cpufreq_governor_attr_set.o
+ 
+ obj-$(CONFIG_CPUFREQ_DT)		+= cpufreq-dt.o
+ obj-$(CONFIG_CPUFREQ_DT_PLATDEV)	+= cpufreq-dt-platdev.o
++obj-$(CONFIG_KK_KIRIN710_CPUFREQ)	+= kk-kirin710-cpufreq.o
+ 
+ # Traces
+ CFLAGS_amd-pstate-trace.o               := -I$(src)
+diff --git a/drivers/cpufreq/kk-kirin710-cpufreq.c b/drivers/cpufreq/kk-kirin710-cpufreq.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a20ccc80cf9362cc57cf5361b19fb16c72d7fa82
+--- /dev/null
++++ b/drivers/cpufreq/kk-kirin710-cpufreq.c
+@@ -0,0 +1,268 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Kara Kutu (G36, Tur 3): Kirin 710 CPU frekansı — 4.9'daki hw_vote oy mekanizmasının birebir taşıması.
++ *
++ * 4.9 kaynağı: drivers/hisi/hw_vote/hw_vote.c (hv_reg_write/hv_reg_read, hisi_hv_set_freq, hisi_hv_get_result),
++ * drivers/cpufreq/hisi/hisi_cpufreq_dt.c (hisi_cpufreq_set, hisi_cpufreq_policy_cur_init, hisi_cpufreq_get),
++ * canlı DT "hw_vote" (PMCTRL fff31000): big-freq vote-src-1 = <0x270 0xff 0xff0000>, little-freq vote-src-1 =
++ * <0x280 0xff 0xff0000>, sonuç result_reg = <0x2dc 0xff 0xff> (big) / <0x2dc 0xff00 0xff00> (little), ratio 16;
++ * cpu düğümleri freq-vote-channel = "big-freq|little-freq", "vote-src-1".
++ *
++ *   oy yazma (hv_reg_write):  writel(wr_mask | ((kHz / 1000 / ratio) & 0xff) << shift, PMCTRL + oy)
++ *                              = PMCTRL+0x270 (big) / 0x280 (little) <- 0x00ff0000 | (MHz / 16)
++ *   ilk durum (policy_cur_init): sonuç alanı oku -> en yakın tablo frekansı (RELATION_C) -> policy->cur ve o oyu yaz
++ *   .get (hisi_cpufreq_get):     policy->cur (donanım okunmaz)
++ *
++ * Yalnız CPU kümeleri (GPU oyu 0x290'a DOKUNULMAZ); vote-src-2 alanlarına yazılmaz; başka PMCTRL/LPM3 yazması YOK.
++ * G36 eki (yalnız okuma): her oydan sonra sonuç yazmacı 0x2dc'den geri okunur (en çok 20 ms) ve log'a yazılır.
++ * Frekans tabloları canlı 4.9 DT'sinin opp_table0/1'inden (G22) — DT'den verilir.
++ * "karakutu,sahte-lpm3" (yalnız QEMU DT'si): LPM3 yokken sonuç alanını sürücü kendisi kopyalar (benzetim).
++ */
++#include <linux/cpufreq.h>
++#include <linux/cpu.h>
++#include <linux/delay.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/slab.h>
++
++#define KK_SONUC_REG	0x2dc
++#define KK_WR_MASK	0x00ff0000
++#define KK_RATIO	16
++#define KK_KUME_SAYI	2
++#define KK_FREK_MAX	16
++
++struct kk_kume {
++	const char *ad;
++	u32 oy_reg;			/* 0x280 little / 0x270 big */
++	u32 sonuc_shift;		/* 8 little / 0 big */
++	u32 ilk_cpu, cpu_sayi;
++	struct cpufreq_frequency_table tablo[KK_FREK_MAX + 1];
++	u32 n_oy, n_uyusmaz;
++};
++
++static struct regmap *kk_pmctrl;
++static bool kk_sahte;
++static struct kk_kume kk_kumeler[KK_KUME_SAYI];
++static struct device *kk_dev;
++static DEFINE_MUTEX(kk_kilit);
++
++/* G37: yoklama 200 ms -> oy sayısı artar; geri okuma HER oyda yapılır, log satırı ise yalnız kümenin ilk 64 oyunda,
++ * her FARKLI'da ve her 50. oyda (özet) yazılır (pstore konsolu açılış kanıtını taşırmasın). Toplamlar sysfs'te. */
++static unsigned int kk_oy_toplam, kk_uyusmaz_toplam, kk_en_uzun_us;
++/*
++ * G59-L: kayit hiz siniri. Oy yazimi her gecisten sonra sayilir (n_oy/uyusmaz/en uzun us DEGISMEZ); yalniz satir yazimi
++ * seyrelir: ilk 64 oy (acilis), sonra kumeler ortak en cok 60 sn'de 1 ozet satiri (icindeki [oy N, uyusmaz N] sayaclari
++ * toplami verir), uyusmazlik (FARKLI) satiri en cok 30 sn'de 1. Cihazda 10 dk'da ~130 satir (journal yazma oranini
++ * kaldiriyordu) -> en cok ~10 satir (acilis 64/kume haric). Cagrilar kk_kilit altinda serilesir (kilit gerekmez).
++ */
++#define KK_LOG_ARALIK_SN	600
++#define KK_LOG_UYUSMAZ_SN	30
++static unsigned long kk_son_log_j, kk_son_uyusmaz_j;
++static bool kk_log_var, kk_uyusmaz_var;
++module_param_named(oy_toplam, kk_oy_toplam, uint, 0444);
++module_param_named(uyusmaz_toplam, kk_uyusmaz_toplam, uint, 0444);
++module_param_named(en_uzun_us, kk_en_uzun_us, uint, 0444);
++
++static struct kk_kume *kk_kume_bul(unsigned int cpu)
++{
++	int i;
++
++	for (i = 0; i < KK_KUME_SAYI; i++)
++		if (cpu >= kk_kumeler[i].ilk_cpu && cpu < kk_kumeler[i].ilk_cpu + kk_kumeler[i].cpu_sayi)
++			return &kk_kumeler[i];
++	return NULL;
++}
++
++static u32 kk_sonuc_alan(struct kk_kume *c, u32 *ham)
++{
++	u32 v = 0;
++
++	regmap_read(kk_pmctrl, KK_SONUC_REG, &v);
++	if (ham)
++		*ham = v;
++	return (v >> c->sonuc_shift) & 0xff;
++}
++
++/* hv_reg_write birebir: değer alanı 8 bit, taşarsa 0xff'e kırpılır */
++static void kk_oy_yaz(struct kk_kume *c, unsigned int khz, unsigned int eski_khz)
++{
++	u32 oy = khz / 1000 / KK_RATIO, yaz, alan = 0, ham = 0, oyreg = 0;
++	ktime_t t0;
++	s64 us;
++	int i;
++	bool yaz_log = false;
++
++	if (oy > 0xff)
++		oy = 0xff;
++	yaz = KK_WR_MASK | (oy & 0xff);
++	t0 = ktime_get();
++	regmap_write(kk_pmctrl, c->oy_reg, yaz);
++	if (kk_sahte)	/* QEMU: LPM3 benzetimi */
++		regmap_update_bits(kk_pmctrl, KK_SONUC_REG, 0xff << c->sonuc_shift, oy << c->sonuc_shift);
++	for (i = 0; i < 40; i++) {
++		alan = kk_sonuc_alan(c, &ham);
++		if (alan == oy)
++			break;
++		usleep_range(400, 600);
++	}
++	us = ktime_us_delta(ktime_get(), t0);
++	regmap_read(kk_pmctrl, c->oy_reg, &oyreg);
++	c->n_oy++;
++	kk_oy_toplam++;
++	if (us > kk_en_uzun_us)
++		kk_en_uzun_us = us;
++	if (alan != oy) {
++		c->n_uyusmaz++;
++		kk_uyusmaz_toplam++;
++	}
++	if (c->n_oy <= 8) {
++		yaz_log = true;
++	} else if (alan != oy) {
++		if (!kk_uyusmaz_var || time_after(jiffies, kk_son_uyusmaz_j + KK_LOG_UYUSMAZ_SN * HZ)) {
++			yaz_log = true;
++			kk_uyusmaz_var = true;
++			kk_son_uyusmaz_j = jiffies;
++		}
++	} else if (!kk_log_var || time_after(jiffies, kk_son_log_j + KK_LOG_ARALIK_SN * HZ)) {
++		yaz_log = true;
++	}
++	if (yaz_log) {
++		kk_log_var = true;
++		kk_son_log_j = jiffies;
++		dev_info(kk_dev, "kk: cpufreq: %s %u -> %u kHz: oy %u (0x%03x <- 0x%08x, geri 0x%08x); 0x2dc=0x%08x alan=%u beklenen=%u %s (%lld us) [oy %u, uyusmaz %u]\n",
++			 c->ad, eski_khz, khz, oy, c->oy_reg, yaz, oyreg, ham, alan, oy,
++			 alan == oy ? "AYNI" : "FARKLI", us, c->n_oy, c->n_uyusmaz);
++	}
++}
++
++static int kk_target_index(struct cpufreq_policy *policy, unsigned int index)
++{
++	struct kk_kume *c = policy->driver_data;
++
++	mutex_lock(&kk_kilit);
++	kk_oy_yaz(c, policy->freq_table[index].frequency, policy->cur);
++	mutex_unlock(&kk_kilit);
++	return 0;
++}
++
++static unsigned int kk_get(unsigned int cpu)
++{
++	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(cpu);
++
++	return policy ? policy->cur : 0;	/* 4.9 hisi_cpufreq_get */
++}
++
++static int kk_init(struct cpufreq_policy *policy)
++{
++	struct kk_kume *c = kk_kume_bul(policy->cpu);
++	unsigned int i, khz, idx;
++	u32 ham;
++
++	if (!c)
++		return -ENODEV;
++	for (i = 0; i < c->cpu_sayi; i++)
++		cpumask_set_cpu(c->ilk_cpu + i, policy->cpus);
++	policy->driver_data = c;
++	policy->freq_table = c->tablo;
++	policy->cpuinfo.transition_latency = 2000000;	/* 4.9: 2 ms */
++
++	/* hisi_cpufreq_policy_cur_init: sonuç -> en yakın tablo frekansı -> o oyu yaz */
++	khz = kk_sonuc_alan(c, &ham) * 1000 * KK_RATIO;
++	/* RELATION_C: en yakın tablo frekansı (çekirdeğin sıralanmamış tablo yolu init'te policy->min/max'a dayanıyor) */
++	for (idx = 0, i = 1; c->tablo[i].frequency != CPUFREQ_TABLE_END; i++)
++		if (abs((int)c->tablo[i].frequency - (int)khz) < abs((int)c->tablo[idx].frequency - (int)khz))
++			idx = i;
++	policy->cur = c->tablo[idx].frequency;
++	dev_info(kk_dev, "kk: cpufreq: %s (cpu %u-%u) ilk sonuc 0x2dc=0x%08x -> %u kHz, en yakin tablo %u kHz\n",
++		 c->ad, c->ilk_cpu, c->ilk_cpu + c->cpu_sayi - 1, ham, khz, policy->cur);
++	mutex_lock(&kk_kilit);
++	kk_oy_yaz(c, policy->cur, khz);
++	mutex_unlock(&kk_kilit);
++	return 0;
++}
++
++static struct cpufreq_driver kk_cpufreq_driver = {
++	.name		= "kk-kirin710",
++	.flags		= CPUFREQ_IS_COOLING_DEV | CPUFREQ_HAVE_GOVERNOR_PER_POLICY,
++	.verify		= cpufreq_generic_frequency_table_verify,
++	.target_index	= kk_target_index,
++	.get		= kk_get,
++	.init		= kk_init,
++	.attr		= cpufreq_generic_attr,
++};
++
++static int kk_kume_oku(struct device_node *np, int i, const char *ad)
++{
++	struct kk_kume *c = &kk_kumeler[i];
++	char p[40];
++	u32 v[KK_FREK_MAX];
++	int n, j;
++
++	c->ad = ad;
++	snprintf(p, sizeof(p), "karakutu,%s-khz", ad);
++	n = of_property_count_u32_elems(np, p);
++	if (n <= 0 || n > KK_FREK_MAX || of_property_read_u32_array(np, p, v, n))
++		return -EINVAL;
++	for (j = 0; j < n; j++) {
++		c->tablo[j].driver_data = j;
++		c->tablo[j].frequency = v[j];
++	}
++	c->tablo[n].frequency = CPUFREQ_TABLE_END;
++	snprintf(p, sizeof(p), "karakutu,%s-oy", ad);
++	if (of_property_read_u32(np, p, &c->oy_reg))
++		return -EINVAL;
++	if (c->oy_reg != 0x270 && c->oy_reg != 0x280)	/* yalnız CPU kümeleri; GPU 0x290'a asla */
++		return -EPERM;
++	snprintf(p, sizeof(p), "karakutu,%s-sonuc-shift", ad);
++	if (of_property_read_u32(np, p, &c->sonuc_shift))
++		return -EINVAL;
++	snprintf(p, sizeof(p), "karakutu,%s-cpular", ad);
++	if (of_property_read_u32_index(np, p, 0, &c->ilk_cpu) || of_property_read_u32_index(np, p, 1, &c->cpu_sayi))
++		return -EINVAL;
++	return 0;
++}
++
++static int kk_cpufreq_probe(struct platform_device *pdev)
++{
++	struct device_node *np = pdev->dev.of_node;
++	int r;
++
++	kk_dev = &pdev->dev;
++	kk_pmctrl = syscon_regmap_lookup_by_phandle(np, "karakutu,pmctrl");
++	if (IS_ERR(kk_pmctrl))
++		return dev_err_probe(&pdev->dev, PTR_ERR(kk_pmctrl), "kk: cpufreq: pmctrl yok\n");
++	kk_sahte = of_property_read_bool(np, "karakutu,sahte-lpm3");
++	r = kk_kume_oku(np, 0, "little");
++	if (!r)
++		r = kk_kume_oku(np, 1, "big");
++	if (r)
++		return dev_err_probe(&pdev->dev, r, "kk: cpufreq: DT tablolari hatali\n");
++	dev_info(&pdev->dev, "kk: cpufreq: 4.9 hw_vote (vote-src-1) oy yazmaclari little 0x%03x / big 0x%03x, sonuc 0x2dc; GPU oyuna dokunulmaz%s\n",
++		 kk_kumeler[0].oy_reg, kk_kumeler[1].oy_reg, kk_sahte ? "; SAHTE LPM3 (QEMU)" : "");
++	return cpufreq_register_driver(&kk_cpufreq_driver);
++}
++
++static void kk_cpufreq_remove(struct platform_device *pdev)
++{
++	cpufreq_unregister_driver(&kk_cpufreq_driver);
++}
++
++static const struct of_device_id kk_cpufreq_of_match[] = {
++	{ .compatible = "karakutu,kirin710-cpufreq" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, kk_cpufreq_of_match);
++
++static struct platform_driver kk_cpufreq_platdrv = {
++	.probe = kk_cpufreq_probe,
++	.remove = kk_cpufreq_remove,
++	.driver = { .name = "kk-kirin710-cpufreq", .of_match_table = kk_cpufreq_of_match },
++};
++module_platform_driver(kk_cpufreq_platdrv);
++MODULE_DESCRIPTION("Kara Kutu: Kirin 710 hw_vote cpufreq (4.9 birebir)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/cpuidle/dt_idle_states.c b/drivers/cpuidle/dt_idle_states.c
+index 97feb7d8fb2329fa4e0f20a858e0a9c1680ff49a..fd875e4398694f3b9003b303075231d16f5a057a 100644
+--- a/drivers/cpuidle/dt_idle_states.c
++++ b/drivers/cpuidle/dt_idle_states.c
+@@ -79,6 +79,13 @@ static int init_state_node(struct cpuidle_state *idle_state,
+ 	idle_state->flags = CPUIDLE_FLAG_RCU_IDLE;
+ 	if (of_property_read_bool(state_node, "local-timer-stop"))
+ 		idle_state->flags |= CPUIDLE_FLAG_TIMER_STOP;
++	/*
++	 * Kara Kutu G45: "karakutu,varsayilan-kapali" -> durum açılışta kapalı (CPUIDLE_FLAG_OFF =
++	 * DISABLED_BY_USER, cpuidle.c:649-650). Yalnız çalışırken sysfs stateN/disable=0 ile açılır;
++	 * reboot'ta yine kapalı başlar (kalıcı ayar yok).
++	 */
++	if (of_property_read_bool(state_node, "karakutu,varsayilan-kapali"))
++		idle_state->flags |= CPUIDLE_FLAG_OFF;
+ 	/*
+ 	 * TODO:
+ 	 *	replace with kstrdup and pointer assignment when name
+diff --git a/drivers/firmware/psci/psci.c b/drivers/firmware/psci/psci.c
+index d6701d81cf6807d82252e8655c60186552e2303f..3a25296778f3f81e3d674c92fcb34fdabb890343 100644
+--- a/drivers/firmware/psci/psci.c
++++ b/drivers/firmware/psci/psci.c
+@@ -172,12 +172,19 @@ int psci_set_osi_mode(bool enable)
+ 	return psci_to_linux_errno(err);
+ }
+ 
++/*
++ * Kara Kutu G45: DT /cpus/idle-states düğümünde "karakutu,cpu-suspend-hvc" varsa YALNIZ CPU_SUSPEND hvc ile çağrılır
++ * (4.9 canlı DT: method "hvc", cpu_suspend 0xc4000001 -> HHEE üzerinden). Diğer bütün PSCI çağrıları
++ * (CPU_ON, SYSTEM_RESET, FEATURES...) ana hatta kanıtlanmış conduit'te (smc) kalır.
++ */
++static psci_fn *kk_cpu_suspend_fn;
++
+ static __always_inline int
+ __psci_cpu_suspend(u32 fn, u32 state, unsigned long entry_point)
+ {
+ 	int err;
+ 
+-	err = invoke_psci_fn(fn, state, entry_point, 0);
++	err = (kk_cpu_suspend_fn ? kk_cpu_suspend_fn : invoke_psci_fn)(fn, state, entry_point, 0);
+ 	return psci_to_linux_errno(err);
+ }
+ 
+@@ -683,7 +690,34 @@ static int __init psci_0_2_init(const struct device_node *np)
+ 	 * can be carried out according to the specific version reported
+ 	 * by firmware
+ 	 */
+-	return psci_probe();
++	err = psci_probe();
++	if (err)
++		return err;
++
++	/* Kara Kutu G45 (Y2): CPU_SUSPEND biçimi loglanır; 4.9 parametreleri ORİJİNAL biçimde (0x10000 / 0x1010000). */
++	pr_info("kk: psci: FEATURES(CPU_SUSPEND)=0x%x -> %s bicim\n", psci_cpu_suspend_feature,
++		psci_has_ext_power_state() ? "GENISLETILMIS" : "orijinal");
++	{
++		/* bayrak /cpus/idle-states düğümünde (QEMU /psci düğümünü kendisi yeniden yazdığı için orada değil) */
++		struct device_node *idn = of_find_node_by_path("/cpus/idle-states");
++		bool hvc = idn && of_property_read_bool(idn, "karakutu,cpu-suspend-hvc");
++
++		of_node_put(idn);
++		if (!hvc)
++			return 0;
++	}
++	{
++		if (psci_has_ext_power_state()) {
++			/* 4.9 parametreleri yanlış yorumlanır (bağlam kaybı biti 30 sanılır): cpuidle kaydolmasın */
++			psci_ops.cpu_suspend = NULL;
++			pr_warn("kk: psci: genisletilmis StateID bicimi; 4.9 parametreleriyle uyumsuz -> CPU_SUSPEND KAPALI (cpuidle-psci kaydolmaz)\n");
++		} else {
++			kk_cpu_suspend_fn = __invoke_psci_fn_hvc;
++			pr_info("kk: psci: CPU_SUSPEND hvc ile (4.9 gibi); diger cagrilar %s\n",
++				invoke_psci_fn == __invoke_psci_fn_hvc ? "hvc" : "smc");
++		}
++	}
++	return 0;
+ }
+ 
+ /*
+diff --git a/drivers/mfd/Kconfig b/drivers/mfd/Kconfig
+index f08b8009eeea03dbd2931a578c01443550ba5427..1f268c5b811fbe6e9e11c833a9d859a14450d252 100644
+--- a/drivers/mfd/Kconfig
++++ b/drivers/mfd/Kconfig
+@@ -1522,6 +1522,15 @@ config MFD_SUN6I_PRCM
+ 	  in the A31, A23, and A33 SoCs. Other Allwinner SoCs contain similar
+ 	  hardware, but they do not use this driver.
+ 
++config MFD_KK_SPMI_SYSCON
++	bool "Kara Kutu: SPMI PMIC regmap as syscon (Kirin 710 reboot-mode)"
++	depends on SPMI && OF
++	select REGMAP_SPMI
++	select MFD_SYSCON
++	help
++	  Exposes an SPMI PMIC as a plain regmap registered as a syscon, so that
++	  syscon-reboot-mode can store the reboot reason in a PMIC register.
++
+ config MFD_SYSCON
+ 	bool "System Controller Register R/W Based on Regmap"
+ 	select REGMAP_MMIO
+diff --git a/drivers/mfd/Makefile b/drivers/mfd/Makefile
+index 2a9f91e81af83648c4b0f8f4224b477e6ee599ea..fee7cce6d99099febfc8778b17d13981d67069ef 100644
+--- a/drivers/mfd/Makefile
++++ b/drivers/mfd/Makefile
+@@ -289,3 +289,4 @@ obj-$(CONFIG_MFD_ATC260X_I2C)	+= atc260x-i2c.o
+ 
+ obj-$(CONFIG_MFD_RSMU_I2C)	+= rsmu_i2c.o rsmu_core.o
+ obj-$(CONFIG_MFD_RSMU_SPI)	+= rsmu_spi.o rsmu_core.o
++obj-$(CONFIG_MFD_KK_SPMI_SYSCON)	+= kk-spmi-syscon.o
+diff --git a/drivers/mfd/kk-spmi-syscon.c b/drivers/mfd/kk-spmi-syscon.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..74c81c134174edecdd9ab51e124f3d60a86fc2db
+--- /dev/null
++++ b/drivers/mfd/kk-spmi-syscon.c
+@@ -0,0 +1,105 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Kara Kutu (Görev 23) — SPMI üzerindeki PMIC'i (Kirin 710: hi6555v200, sid 0) yalnızca
++ * bir regmap olarak sunar ve bunu syscon olarak kaydeder. Amaç: standart
++ * "syscon-reboot-mode" sürücüsünün, 4.9 vendor kernel'in yaptığı gibi reboot
++ * nedenini PMIC HRST_REG13'e (0x1E1) yazabilmesi ("reboot bootloader" -> 0x01).
++ *
++ * Probe sırasında SPMI veri yolunda HİÇBİR işlem yapılmaz (yalnız regmap kurulur);
++ * ilk ve tek erişim, reboot-mode bildiriminde regmap_update_bits() ile olur.
++ * Regülatör, IRQ ya da başka bir PMIC işlevi YOK.
++ *
++ * G48 (W11, yalnız DARALTIR): regmap'e .writeable_reg eklendi. Bu regmap üzerinden yazılabilen PMIC yazmaçları
++ * YALNIZ 0x1E1 (HRST_REG13, reboot-mode; "reboot bootloader" dönüş yolu) ve 0x3E (W1 en_32k_bt, kk-sdio-kapi).
++ * Başka her adrese regmap_write/update_bits -EIO döner (regmap.c _regmap_write -> regmap_writeable). Okumalar
++ * değişmez. G98 (CONFIG_KK_TUS): + 0x18C/0x18D (PMIC IRQ maske) ve 0x19B/0x19C (IRQ durum, W1C) — yalnız kk-tus-k3
++ * güç tuşu kesmesi (4.9 hisi_pmic_spmi'nin aynı yazmaları). Tutarlılık: probe DT'deki reboot-mode "offset" değerinin listede olduğunu denetler; değilse (dönüş yolu
++ * bozulmasın diye) kısıtsız regmap kurulur ve bu açıkça loglanır (= G47 davranışı).
++ */
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/regmap.h>
++#include <linux/spmi.h>
++
++#define KK_PMIC_HRST_REG13	0x1e1	/* reboot-mode (DT offset) */
++#define KK_PMIC_32K_BT		0x3e	/* W1 (kk-sdio-kapi) */
++#define KK_PMIC_IRQ_MASK0	0x18c	/* G98 kk-tus-k3 */
++#define KK_PMIC_IRQ_MASK1	0x18d
++#define KK_PMIC_IRQ0		0x19b
++#define KK_PMIC_IRQ1		0x19c
++
++static bool kk_spmi_yazilabilir(struct device *dev, unsigned int reg)
++{
++	if (reg == KK_PMIC_HRST_REG13 || reg == KK_PMIC_32K_BT)
++		return true;
++#ifdef CONFIG_KK_TUS
++	/* G98 kk-tus-k3: power key IRQ mask/clear (4.9 hisi_pmic_spmi irq-mask-addr <0x18c 2>, irq-addr <0x19b 2>) */
++	if (reg == KK_PMIC_IRQ_MASK0 || reg == KK_PMIC_IRQ_MASK1 || reg == KK_PMIC_IRQ0 || reg == KK_PMIC_IRQ1)
++		return true;
++#endif
++	return false;
++}
++
++static const struct regmap_config kk_spmi_syscon_regmap = {
++	.reg_bits	= 16,
++	.val_bits	= 8,
++	.max_register	= 0xffff,
++	.writeable_reg	= kk_spmi_yazilabilir,	/* G48 W11 */
++};
++
++/* G48 W11: yalnız DT tutarsızsa (reboot-mode offset listede değil) kullanılan, G47 ile aynı kısıtsız yapılandırma */
++static const struct regmap_config kk_spmi_syscon_regmap_kisitsiz = {
++	.reg_bits	= 16,
++	.val_bits	= 8,
++	.max_register	= 0xffff,
++};
++
++static int kk_spmi_syscon_probe(struct spmi_device *sdev)
++{
++	struct device *dev = &sdev->dev;
++	struct device_node *rm;
++	struct regmap *map;
++	u32 off = 0;
++	bool tutarli;
++	int ret;
++
++	rm = of_get_child_by_name(dev->of_node, "reboot-mode");
++	tutarli = rm && !of_property_read_u32(rm, "offset", &off) && kk_spmi_yazilabilir(dev, off);
++	of_node_put(rm);
++	map = devm_regmap_init_spmi_ext(sdev, tutarli ? &kk_spmi_syscon_regmap : &kk_spmi_syscon_regmap_kisitsiz);
++	if (IS_ERR(map))
++		return dev_err_probe(dev, PTR_ERR(map), "regmap\n");
++
++	ret = of_syscon_register_regmap(dev->of_node, map);
++	if (ret)
++		return dev_err_probe(dev, ret, "syscon kaydi\n");
++
++	dev_info(dev, "kk: PMIC regmap (sid %d) syscon olarak kaydedildi\n", sdev->usid);
++	if (tutarli)
++		dev_info(dev, "kk: PMIC regmap W11: yazilabilir YALNIZ 0x%03x (reboot-mode, DT offset 0x%x TUTTU) ve 0x%02x (W1); okumalar degismedi\n",
++			 KK_PMIC_HRST_REG13, off, KK_PMIC_32K_BT);
++	else
++		dev_warn(dev, "kk: PMIC regmap W11 TUTARSIZ: DT reboot-mode offset 0x%x listede degil ya da yok -> KISITSIZ (G47 davranisi; donus yolu korunur)\n",
++			 off);
++	return devm_of_platform_populate(dev);
++}
++
++static const struct of_device_id kk_spmi_syscon_of_match[] = {
++	{ .compatible = "karakutu,spmi-syscon" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, kk_spmi_syscon_of_match);
++
++static struct spmi_driver kk_spmi_syscon_driver = {
++	.probe = kk_spmi_syscon_probe,
++	.driver = {
++		.name = "kk-spmi-syscon",
++		.of_match_table = kk_spmi_syscon_of_match,
++	},
++};
++module_spmi_driver(kk_spmi_syscon_driver);
++
++MODULE_DESCRIPTION("Kara Kutu: SPMI PMIC regmap'ini syscon olarak sun");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/watchdog/softdog.c b/drivers/watchdog/softdog.c
+index 7a1096265f180772021a439c4e394cf7e7c2fb76..8e1645fbdaf1b9f54e400b2e59d5426479af65b7 100644
+--- a/drivers/watchdog/softdog.c
++++ b/drivers/watchdog/softdog.c
+@@ -197,8 +197,13 @@ static int __init softdog_init(void)
+ 		softdog_preticktock.function = softdog_pretimeout;
+ 	}
+ 
+-	if (soft_active_on_boot)
++	if (soft_active_on_boot) {
+ 		softdog_ping(&softdog_dev);
++		/* Kara Kutu (G28, yalnız QEMU sınaması): "bootloader'ın açık bıraktığı donanım"
++		 * gibi davran; çekirdek kullanıcı alanı açana kadar besler, watchdog.open_timeout
++		 * dolunca bırakır (cihazdaki SP805 ile aynı watchdog_dev yolu). Cihaz imajında softdog yok. */
++		set_bit(WDOG_HW_RUNNING, &softdog_dev.status);
++	}
+ 
+ 	ret = watchdog_register_device(&softdog_dev);
+ 	if (ret)
+diff --git a/drivers/watchdog/sp805_wdt.c b/drivers/watchdog/sp805_wdt.c
+index 68dcdd758ab7c94de0ef1ce5cb0cae4e15f971f6..a0294233711cd9ce382d8a0578e85f3d5a2055ff 100644
+--- a/drivers/watchdog/sp805_wdt.c
++++ b/drivers/watchdog/sp805_wdt.c
+@@ -73,6 +73,10 @@ struct sp805_wdt {
+ 	u64				rate;
+ 	struct amba_device		*adev;
+ 	unsigned int			load_val;
++	bool				irq_is_reset;	/* Kara Kutu: Kirin */
++	bool				kk_geri_oku;	/* G49 A2: sonraki yapılandırmada LOAD/CONTROL geri okunur */
++	unsigned int			kk_red;		/* G49 A1: reddedilen yazma sayısı */
++	unsigned int			kk_farkli;	/* G49 A2: tutmayan geri okuma sayısı */
+ };
+ 
+ static bool nowayout = WATCHDOG_NOWAYOUT;
+@@ -80,6 +84,75 @@ module_param(nowayout, bool, 0);
+ MODULE_PARM_DESC(nowayout,
+ 		"Set to 1 to keep watchdog running after device release");
+ 
++/*
++ * Kara Kutu G49 (TASARIM-WDT A1): bu sürücünün SP805'e yaptığı HER yazma kk_wdt_yaz()'dan geçer.
++ *  - Ofset derleme zamanı sabiti olmalı ve beyaz listede: {LOAD 0x000, CONTROL 0x008, INTCLR 0x00C, LOCK 0xC00}
++ *    (BUILD_BUG_ON; 0x004 VALUE, 0x010 RIS, 0x014 MIS, Hisi 0x018 WDLOAD_B ve başka her ofset DERLENMEZ).
++ *  - Değer kısıtı (kk_wdt_deger_izinli, saf işlev; birim testi aynen derler):
++ *      LOCK    ∈ {0x1ACCE551, 0x1};   INTCLR = 0x1;
++ *      CONTROL = 0x3, ya da 0 YALNIZ restart yolunda (hemen ardından 0x3);
++ *      LOAD    ∈ [rate/2 - 1, rate*600 - 1] (1..600 sn; iki aşamalı kipte rate/2 tabanı), ya da 0 YALNIZ restart yolunda.
++ *  - Kısıta uymayan değer YAZILMAZ; red sayılır ve bir kez loglanır. wdt_setload 600 sn üstünü zaten reddeder
++ *    (çekirdek zamanlaması ile donanım yükü ayrışmasın diye), yani kısıt çalışan sistemde tetiklenmez.
++ * Bu kapı yeni bir yazma eklemez: G24/G25'ten beri yapılan W1-W4 yazmalarının aynısı, aynı sırayla.
++ */
++#define KK_WDT_SANIYE_AZAMI	600u
++/* KK-G49-WDT-BIRIM-BASLA: bu işaretler arası saf C; birim testi (work/g49/birlesik/birim-wdt) aynen derler */
++static bool kk_wdt_ofs_izinli(unsigned int ofs)
++{
++	return ofs == WDTLOAD || ofs == WDTCONTROL || ofs == WDTINTCLR || ofs == WDTLOCK;
++}
++
++static bool kk_wdt_deger_izinli(unsigned int ofs, u32 val, u64 rate, bool restart)
++{
++	switch (ofs) {
++	case WDTLOCK:
++		return val == UNLOCK || val == LOCK;
++	case WDTINTCLR:
++		return val == INT_MASK;
++	case WDTCONTROL:
++		return val == (INT_ENABLE | RESET_ENABLE) || (restart && val == 0);
++	case WDTLOAD:
++		if (restart && val == 0)
++			return true;
++		return rate >= 2 && (u64)val + 1 >= div_u64(rate, 2) &&
++		       (u64)val + 1 <= rate * KK_WDT_SANIYE_AZAMI;
++	default:
++		return false;
++	}
++}
++
++/* G49 A4: kalan süre (saniye). irq-is-reset (Kirin tek aşama): ilk dolum = reset, kalan = VALUE.
++ * İki aşamalı kip: kesme etkin değilse VALUE + LOAD + 1 (ana hat davranışı aynen). */
++static u64 kk_wdt_kalan(u32 value, bool ris, u32 load_val, bool irq_is_reset)
++{
++	u64 load = value;
++
++	if (!irq_is_reset && !ris)
++		load += (u64)load_val + 1;
++	return load;
++}
++/* KK-G49-WDT-BIRIM-SON */
++
++static noinline void __kk_wdt_yaz(struct sp805_wdt *wdt, unsigned int ofs, u32 val, bool restart)
++{
++	if (!kk_wdt_ofs_izinli(ofs) || !kk_wdt_deger_izinli(ofs, val, wdt->rate, restart)) {
++		wdt->kk_red++;
++		pr_warn_once("sp805-wdt: kk: wdt yazma REDDEDILDI ofs=0x%03x deger=0x%08x restart=%d (beyaz liste; yazilmadi)\n",
++			     ofs, val, restart);
++		return;
++	}
++	writel_relaxed(val, wdt->base + ofs);
++}
++
++#define kk_wdt_yaz(wdt, ofs, val, restart)					\
++	do {									\
++		BUILD_BUG_ON(!__builtin_constant_p(ofs));			\
++		BUILD_BUG_ON((ofs) != WDTLOAD && (ofs) != WDTCONTROL &&		\
++			     (ofs) != WDTINTCLR && (ofs) != WDTLOCK);		\
++		__kk_wdt_yaz(wdt, ofs, val, restart);				\
++	} while (0)
++
+ /* returns true if wdt is running; otherwise returns false */
+ static bool wdt_is_running(struct watchdog_device *wdd)
+ {
+@@ -103,15 +176,35 @@ static int wdt_setload(struct watchdog_device *wdd, unsigned int timeout)
+ 	 * interrupt already occurred then it resets the system. This is why
+ 	 * load is half of what should be required.
+ 	 */
+-	load = div_u64(rate, 2) * timeout - 1;
++	/*
++	 * Kara Kutu (Kirin 710): the FIRST expiry (interrupt) is taken by BL31/LPM3
++	 * and resets the SoC at once (reboot reason AP_S_AWDT, subtype
++	 * HI_APWDT_BL31LPM3; Görev 24). Use a single stage: interrupt at `timeout`,
++	 * and let the watchdog core ping every timeout/4 (max_hw_heartbeat_ms below).
++	 */
++	/* G49 A1: 1..600 sn dışı reddedilir (değişiklik yok; systemd 60 s / 120 s, init varsayılan 60 s) */
++	if (timeout < 1 || timeout > KK_WDT_SANIYE_AZAMI)
++		return -EINVAL;
++
++	if (wdt->irq_is_reset)
++		load = rate * timeout - 1;
++	else
++		load = div_u64(rate, 2) * timeout - 1;
+ 
+ 	load = (load > LOAD_MAX) ? LOAD_MAX : load;
+ 	load = (load < LOAD_MIN) ? LOAD_MIN : load;
+ 
+ 	spin_lock(&wdt->lock);
+ 	wdt->load_val = load;
++	wdt->kk_geri_oku = true;	/* G49 A2: bir sonraki yapılandırmada LOAD/CONTROL geri okunur */
+ 	/* roundup timeout to closest positive integer value */
+-	wdd->timeout = div_u64((load + 1) * 2 + (rate / 2), rate);
++	if (wdt->irq_is_reset) {
++		wdd->timeout = div_u64(load + 1 + (rate / 2), rate);
++		/* core keepalive = min(timeout, max_hw_heartbeat)/2 = timeout/4 */
++		wdd->max_hw_heartbeat_ms = wdd->timeout * 1000 / 2;
++	} else {
++		wdd->timeout = div_u64((load + 1) * 2 + (rate / 2), rate);
++	}
+ 	spin_unlock(&wdt->lock);
+ 
+ 	return 0;
+@@ -122,13 +215,18 @@ static unsigned int wdt_timeleft(struct watchdog_device *wdd)
+ {
+ 	struct sp805_wdt *wdt = watchdog_get_drvdata(wdd);
+ 	u64 load;
++	u32 value;
++	bool ris;
+ 
+ 	spin_lock(&wdt->lock);
+-	load = readl_relaxed(wdt->base + WDTVALUE);
++	value = readl_relaxed(wdt->base + WDTVALUE);
+ 
+-	/*If the interrupt is inactive then time left is WDTValue + WDTLoad. */
+-	if (!(readl_relaxed(wdt->base + WDTRIS) & INT_MASK))
+-		load += wdt->load_val + 1;
++	/*
++	 * If the interrupt is inactive then time left is WDTValue + WDTLoad.
++	 * G49 A4: irq-is-reset kipinde (Kirin) ilk dolum reset'tir; kalan yalnız VALUE (RIS okunmaz).
++	 */
++	ris = wdt->irq_is_reset ? false : !!(readl_relaxed(wdt->base + WDTRIS) & INT_MASK);
++	load = kk_wdt_kalan(value, ris, wdt->load_val, wdt->irq_is_reset);
+ 	spin_unlock(&wdt->lock);
+ 
+ 	return div_u64(load, wdt->rate);
+@@ -146,10 +244,10 @@ wdt_restart(struct watchdog_device *wdd, unsigned long mode, void *cmd)
+ 	 */
+ 	clk_enable(wdt->clk);
+ 
+-	writel_relaxed(UNLOCK, wdt->base + WDTLOCK);
+-	writel_relaxed(0, wdt->base + WDTCONTROL);
+-	writel_relaxed(0, wdt->base + WDTLOAD);
+-	writel_relaxed(INT_ENABLE | RESET_ENABLE, wdt->base + WDTCONTROL);
++	kk_wdt_yaz(wdt, WDTLOCK, UNLOCK, true);
++	kk_wdt_yaz(wdt, WDTCONTROL, 0, true);
++	kk_wdt_yaz(wdt, WDTLOAD, 0, true);
++	kk_wdt_yaz(wdt, WDTCONTROL, INT_ENABLE | RESET_ENABLE, true);
+ 
+ 	/* Flush posted writes. */
+ 	readl_relaxed(wdt->base + WDTLOCK);
+@@ -173,18 +271,35 @@ static int wdt_config(struct watchdog_device *wdd, bool ping)
+ 
+ 	spin_lock(&wdt->lock);
+ 
+-	writel_relaxed(UNLOCK, wdt->base + WDTLOCK);
+-	writel_relaxed(wdt->load_val, wdt->base + WDTLOAD);
+-	writel_relaxed(INT_MASK, wdt->base + WDTINTCLR);
++	kk_wdt_yaz(wdt, WDTLOCK, UNLOCK, false);
++	kk_wdt_yaz(wdt, WDTLOAD, wdt->load_val, false);
++	kk_wdt_yaz(wdt, WDTINTCLR, INT_MASK, false);
+ 
+ 	if (!ping)
+-		writel_relaxed(INT_ENABLE | RESET_ENABLE, wdt->base +
+-				WDTCONTROL);
++		kk_wdt_yaz(wdt, WDTCONTROL, INT_ENABLE | RESET_ENABLE, false);
+ 
+-	writel_relaxed(LOCK, wdt->base + WDTLOCK);
++	kk_wdt_yaz(wdt, WDTLOCK, LOCK, false);
+ 
+ 	/* Flush posted writes. */
+ 	readl_relaxed(wdt->base + WDTLOCK);
++
++	/* G49 A2: açılışta (enable) ve her set_timeout'tan sonraki ilk yapılandırmada LOAD ve CONTROL geri okunur
++	 * (yalnız okuma; tutmazsa yalnız log, davranış değişmez). Her beslemede okunmaz. */
++	if (!ping || wdt->kk_geri_oku) {
++		u32 l = readl_relaxed(wdt->base + WDTLOAD);
++		u32 c = readl_relaxed(wdt->base + WDTCONTROL);
++
++		wdt->kk_geri_oku = false;
++		if (l != wdt->load_val || (c & ENABLE_MASK) != ENABLE_MASK) {
++			wdt->kk_farkli++;
++			pr_warn("sp805-wdt: kk: wdt geri okuma FARKLI (#%u): LOAD=0x%08x beklenen 0x%08x CONTROL=0x%x beklenen 0x3\n",
++				wdt->kk_farkli, l, wdt->load_val, c);
++		} else if (!ping) {
++			pr_info("sp805-wdt: kk: wdt geri okuma TUTTU: LOAD=0x%08x CONTROL=0x%x\n", l, c);
++		} else {
++			pr_info("sp805-wdt: kk: wdt geri okuma (set_timeout) TUTTU: LOAD=0x%08x CONTROL=0x%x\n", l, c);
++		}
++	}
+ 	spin_unlock(&wdt->lock);
+ 
+ 	return 0;
+@@ -206,19 +321,14 @@ static int wdt_disable(struct watchdog_device *wdd)
+ {
+ 	struct sp805_wdt *wdt = watchdog_get_drvdata(wdd);
+ 
+-	spin_lock(&wdt->lock);
+-
+-	writel_relaxed(UNLOCK, wdt->base + WDTLOCK);
+-	writel_relaxed(0, wdt->base + WDTCONTROL);
+-	writel_relaxed(LOCK, wdt->base + WDTLOCK);
+-
+-	/* Flush posted writes. */
+-	readl_relaxed(wdt->base + WDTLOCK);
+-	spin_unlock(&wdt->lock);
+-
+-	clk_disable(wdt->clk);
+-
+-	return 0;
++	/*
++	 * G49 A1: CONTROL <- 0 yalnız restart yolunda izinli (kk_wdt_deger_izinli). Durdurma yolu donanıma YAZMAZ,
++	 * saati kapatmaz ve -EPERM döner. Cihazda bu yola zaten ulaşılamaz (NOWAYOUT, gömülü sürücü, suspend yok,
++	 * irq-is-reset kipinde stop_on_reboot yok); ana hattın eski davranışı UNLOCK, CONTROL <- 0, LOCK idi.
++	 */
++	wdt->kk_red++;
++	pr_warn_once("sp805-wdt: kk: wdt durdurma REDDEDILDI (CONTROL <- 0 yalniz restart yolunda; yazilmadi)\n");
++	return -EPERM;
+ }
+ 
+ static const struct watchdog_info wdt_info = {
+@@ -298,10 +408,23 @@ sp805_wdt_probe(struct amba_device *adev, const struct amba_id *id)
+ 	 * If 'timeout-sec' devicetree property is specified, use that.
+ 	 * Otherwise, use DEFAULT_TIMEOUT
+ 	 */
++	wdt->irq_is_reset = device_property_read_bool(&adev->dev,
++						      "karakutu,irq-is-reset");
+ 	wdt->wdd.timeout = DEFAULT_TIMEOUT;
+ 	watchdog_init_timeout(&wdt->wdd, 0, &adev->dev);
+ 	wdt_setload(&wdt->wdd, wdt->wdd.timeout);
+ 
++	/*
++	 * G49 A3: bootloader'ın bıraktığı durum, wdt_enable'dan ÖNCE, yalnız okuma (yan etkisiz durum yazmaçları;
++	 * WDLOAD_B 0x018 okunmaz). Beklenen (RECON G24): LOAD 0x1e0000 (60 << 15), CONTROL 3.
++	 */
++	dev_info(&adev->dev,
++		 "kk: wdt acilis: LOAD=0x%08x VALUE=0x%08x CONTROL=0x%x RIS=%u MIS=%u LOCK=%u rate=%llu (beklenen LOAD 0x001e0000 CONTROL 0x3)\n",
++		 readl_relaxed(wdt->base + WDTLOAD), readl_relaxed(wdt->base + WDTVALUE),
++		 readl_relaxed(wdt->base + WDTCONTROL), readl_relaxed(wdt->base + WDTRIS) & INT_MASK,
++		 readl_relaxed(wdt->base + WDTMIS) & INT_MASK, readl_relaxed(wdt->base + WDTLOCK),
++		 (unsigned long long)wdt->rate);
++
+ 	/*
+ 	 * If HW is already running, enable/reset the wdt and set the running
+ 	 * bit to tell the wdt subsystem
+@@ -311,8 +434,16 @@ sp805_wdt_probe(struct amba_device *adev, const struct amba_id *id)
+ 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+ 	}
+ 
+-	watchdog_stop_on_reboot(&wdt->wdd);
++	/*
++	 * Kirin: keep the watchdog running across reboot, so that a failed
++	 * restart (LPM3 NMI and PSCI both not resetting) still ends in a reset.
++	 */
++	if (!wdt->irq_is_reset)
++		watchdog_stop_on_reboot(&wdt->wdd);
+ 	ret = watchdog_register_device(&wdt->wdd);
++	if (!ret && wdt->irq_is_reset)
++		dev_info(&adev->dev, "kk: irq-is-reset: tek asama, timeout %us, besleme %ums\n",
++			 wdt->wdd.timeout, wdt->wdd.max_hw_heartbeat_ms / 2);
+ 	if (ret)
+ 		goto err;
+ 	amba_set_drvdata(adev, wdt);

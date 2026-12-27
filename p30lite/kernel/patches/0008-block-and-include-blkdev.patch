@@ -1,0 +1,156 @@
+diff --git a/block/fops.c b/block/fops.c
+index 88f9aef5c0b81f25095b0ea5fbbab583e99ba5d3..71ad6a41d7cbb1570cb8ef57fbff64b753aef243 100644
+--- a/block/fops.c
++++ b/block/fops.c
+@@ -691,6 +691,17 @@ static ssize_t blkdev_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ 	if (!iov_iter_count(from))
+ 		return 0;
+ 
++#ifdef CONFIG_KK_EMMC_YAZMA
++	/*
++	 * Kara Kutu (G53 A12): pencere tanımlı diskte [ki_pos, ki_pos + say) pencereye (açık, sayfa taneciğine
++	 * yuvarlanmış) tam sığmıyorsa veri sayfa önbelleğine girmeden -EPERM. Tamponlu, O_DIRECT ve O_DIRECT'in
++	 * tamponlu geri düşüşü (direct_write_fallback) hepsi buradan geçer; kırpmadan ÖNCEKİ uzunlukla denetlenir.
++	 */
++	ret = kk_bdev_yaz_kapi(bdev, iocb->ki_pos, iov_iter_count(from), KK_A12_YAZ);
++	if (ret)
++		return ret;
++#endif
++
+ 	if (iocb->ki_pos >= size)
+ 		return -ENOSPC;
+ 
+@@ -833,6 +844,16 @@ static long blkdev_fallocate(struct file *file, int mode, loff_t start,
+ 	if ((start | len) & (bdev_logical_block_size(bdev) - 1))
+ 		return -EINVAL;
+ 
++#ifdef CONFIG_KK_EMMC_YAZMA
++	/* Kara Kutu (G53 A12): sayfa önbelleği boşaltılmadan / G/Ç üretilmeden önce. PUNCH_HOLE = silme ailesi. */
++	if (mode & (FALLOC_FL_ZERO_RANGE | FALLOC_FL_PUNCH_HOLE)) {
++		error = kk_bdev_yaz_kapi(bdev, start, len,
++					 (mode & FALLOC_FL_PUNCH_HOLE) ? KK_A12_SIL : KK_A12_SIFIR);
++		if (error)
++			return error;
++	}
++#endif
++
+ 	inode_lock(inode);
+ 	filemap_invalidate_lock(inode->i_mapping);
+ 
+@@ -877,6 +898,21 @@ static int blkdev_mmap(struct file *file, struct vm_area_struct *vma)
+ 	if (bdev_read_only(I_BDEV(bd_inode)))
+ 		return generic_file_readonly_mmap(file, vma);
+ 
++#ifdef CONFIG_KK_EMMC_YAZMA
++	/*
++	 * Kara Kutu (G53 A12): paylaşımlı yazılabilir eşleme sayfa önbelleğini write_iter'ı atlayarak kirletir
++	 * (mremap ile aralık da büyüyebilir) -> pencere tanımlı diskte aralıktan bağımsız red. VM_MAYWRITE:
++	 * sonradan mprotect(PROT_WRITE) yolunu da kapatır. Özel (MAP_PRIVATE) eşleme önbelleği kirletmez.
++	 */
++	if ((vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_MAYWRITE)) {
++		int err = kk_bdev_yaz_kapi(I_BDEV(bd_inode), (u64)vma->vm_pgoff << PAGE_SHIFT,
++					   vma->vm_end - vma->vm_start, KK_A12_MMAP);
++
++		if (err)
++			return err;
++	}
++#endif
++
+ 	return generic_file_mmap(file, vma);
+ }
+ 
+diff --git a/block/ioctl.c b/block/ioctl.c
+index 4fb7fb0704485914baa7e0ea60d3afe05a580a7b..0c52b81febd4f260ee7c9d46c1168c32fd834d50 100644
+--- a/block/ioctl.c
++++ b/block/ioctl.c
+@@ -140,6 +140,11 @@ static int blk_ioctl_discard(struct block_device *bdev, blk_mode_t mode,
+ 	err = blk_validate_byte_range(bdev, start, len);
+ 	if (err)
+ 		return err;
++#ifdef CONFIG_KK_EMMC_YAZMA
++	err = kk_bdev_yaz_kapi(bdev, start, len, KK_A12_SIL);	/* Kara Kutu (G53 A12): önbellek boşaltılmadan */
++	if (err)
++		return err;
++#endif
+ 
+ 	inode_lock(bdev->bd_mapping->host);
+ 	filemap_invalidate_lock(bdev->bd_mapping);
+@@ -196,6 +201,11 @@ static int blk_ioctl_secure_erase(struct block_device *bdev, blk_mode_t mode,
+ 	err = blk_validate_byte_range(bdev, start, len);
+ 	if (err)
+ 		return err;
++#ifdef CONFIG_KK_EMMC_YAZMA
++	err = kk_bdev_yaz_kapi(bdev, start, len, KK_A12_SIL);	/* Kara Kutu (G53 A12) */
++	if (err)
++		return err;
++#endif
+ 
+ 	inode_lock(bdev->bd_mapping->host);
+ 	filemap_invalidate_lock(bdev->bd_mapping);
+@@ -234,6 +244,11 @@ static int blk_ioctl_zeroout(struct block_device *bdev, blk_mode_t mode,
+ 		return -EINVAL;
+ 	if (end < start)
+ 		return -EINVAL;
++#ifdef CONFIG_KK_EMMC_YAZMA
++	err = kk_bdev_yaz_kapi(bdev, start, len, KK_A12_SIFIR);	/* Kara Kutu (G53 A12) */
++	if (err)
++		return err;
++#endif
+ 
+ 	/* Invalidate the page cache, including dirty pages */
+ 	inode_lock(bdev->bd_mapping->host);
+@@ -802,6 +817,11 @@ static int blkdev_cmd_discard(struct io_uring_cmd *cmd,
+ 	err = blk_validate_byte_range(bdev, start, len);
+ 	if (err)
+ 		return err;
++#ifdef CONFIG_KK_EMMC_YAZMA
++	err = kk_bdev_yaz_kapi(bdev, start, len, KK_A12_SIL);	/* Kara Kutu (G53 A12) */
++	if (err)
++		return err;
++#endif
+ 
+ 	err = filemap_invalidate_pages(bdev->bd_mapping, start,
+ 					start + len - 1, nowait);
+diff --git a/include/linux/blkdev.h b/include/linux/blkdev.h
+index eb60179e3b36339b5a6d8f3fbf909836e0f40ef3..69e91f1083d665e5521d51b1929eddcc719a10c6 100644
+--- a/include/linux/blkdev.h
++++ b/include/linux/blkdev.h
+@@ -218,6 +218,15 @@ struct gendisk {
+ 	 * devices that do not have multiple independent access ranges.
+ 	 */
+ 	struct blk_independent_access_ranges *ia_ranges;
++#ifdef CONFIG_KK_EMMC_YAZMA
++	/*
++	 * Kara Kutu (G53 A12): bdev yazma girişi kapısı (block/fops.c, block/ioctl.c; kk_bdev_yaz_kapi).
++	 * NULL = disk pencere tanımsız (bugünkü davranış). Yalnız mmc block, DT'de pencere tanımlı ana alan
++	 * diskinde açılışta bir kez kurar. Dönüş 0 (izin) ya da -EPERM (veri sayfa önbelleğine girmeden).
++	 * Struct'ın SONUNDA: mevcut alanların ofsetleri değişmez.
++	 */
++	int (*kk_yaz_kapi)(struct block_device *bdev, u64 pos, u64 say, unsigned int tur);
++#endif
+ };
+ 
+ /**
+@@ -831,6 +840,22 @@ static inline int bdev_read_only(struct block_device *bdev)
+ 	return bdev_test_flag(bdev, BD_READ_ONLY) || get_disk_ro(bdev->bd_disk);
+ }
+ 
++#ifdef CONFIG_KK_EMMC_YAZMA
++/* Kara Kutu (G53 A12): kapı türleri (drivers/mmc/core/block.c KK-G53-A12-BIRIM bölgesi aynı değerleri kullanır) */
++#define KK_A12_YAZ	0u	/* write_iter: write/pwrite/pwritev(2)/aio/splice/sendfile/loop (tamponlu ve O_DIRECT) */
++#define KK_A12_SIFIR	1u	/* BLKZEROOUT, fallocate ZERO_RANGE */
++#define KK_A12_SIL	2u	/* BLKDISCARD, BLKSECDISCARD, uring discard, fallocate PUNCH_HOLE */
++#define KK_A12_MMAP	3u	/* paylaşımlı + yazılabilir (VM_SHARED|VM_MAYWRITE) mmap */
++#define KK_A12_TUR_SAYI	4u
++/* pos, say: bdev içi bayt. Kapı kurulu değilse 0 (bugünkü davranış). */
++static inline int kk_bdev_yaz_kapi(struct block_device *bdev, u64 pos, u64 say, unsigned int tur)
++{
++	int (*f)(struct block_device *, u64, u64, unsigned int) = READ_ONCE(bdev->bd_disk->kk_yaz_kapi);
++
++	return f ? f(bdev, pos, say, tur) : 0;
++}
++#endif
++
+ bool set_capacity_and_notify(struct gendisk *disk, sector_t size);
+ void disk_force_media_change(struct gendisk *disk);
+ void bdev_mark_dead(struct block_device *bdev, bool surprise);
