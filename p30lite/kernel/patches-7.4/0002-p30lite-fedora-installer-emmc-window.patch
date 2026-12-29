@@ -1,0 +1,23 @@
+diff --git a/arch/arm64/boot/dts/hisilicon/kirin710-huawei-marie-birlesik.dts b/arch/arm64/boot/dts/hisilicon/kirin710-huawei-marie-birlesik.dts
+index ecf83ceae..c870310d7 100644
+--- a/arch/arm64/boot/dts/hisilicon/kirin710-huawei-marie-birlesik.dts
++++ b/arch/arm64/boot/dts/hisilicon/kirin710-huawei-marie-birlesik.dts
+@@ -75,3 +75,18 @@ sdio-kapi {
+ 		};
+ 	};
+ };
++
++/* p30lite Fedora installer (host-only 2026-12-29): eMMC yazma penceresi G46/G49 icin DT tanimi.
++ * pencere = userdata (mmcblk0p70) ILK 1 GiB'i: [17940480, 17940480+2097152) sektor (512 B).
++ * bolum araligi HIL-20261228-192525 dmesg'ten: userdata start=17940480 size=226344960;
++ * kart 244285440 sektor (mmcblk0 size). PARTUUID stock ptable_test'ten (cihaz GPT'si Lineage ile
++ * degismisse kernel pencereyi "hazir" yapmaz -> kk_yazma yok -> kurulum betigi guvenle durur;
++ * gercek PARTUUID initramfs log'unda blkid ile gorunur, DT gunccellenir). */
++&emmc {
++	karakutu,yazma-bolum = "userdata";
++	karakutu,yazma-partuuid = "f9f21f45-a8d4-5f0e-9746-594869aec34e";
++	karakutu,yazma-bolum-no = <70>;
++	karakutu,yazma-bolum-araligi = <17940480 226344960>;
++	karakutu,kart-sektor = <244285440>;
++	karakutu,yazma-araligi = <17940480 2097152>;
++};

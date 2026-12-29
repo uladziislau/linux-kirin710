@@ -1,3 +1,5 @@
+# kernel module
+
 # Ядро p30lite (kirin710 / Huawei MAR-LX1M)
 
 Слой ядра отделён от `stage0/`-сборки: здесь только патчи-дельты и provenance, всё воспроизводимо
@@ -23,7 +25,7 @@
 
 Конфиг — минимальный headless (как в `stage0/build/linux-kirin710/.config`), лежит в каталоге
 сборки (`O=...`): `CONFIG_LOCALVERSION` (`-kk-g0`, `-kk-g1`, `-kk-g2`),
-`CONFIG_INITRAMFS_SOURCE="/home/uladzislau/p30lite/initramfs/initramfs.list"`,
+`CONFIG_INITRAMFS_SOURCE="<корень-p30lite>/initramfs/initramfs.list"`,
 `CONFIG_KK_EMMC_YAZMA=y`, `CONFIG_KK_DWMMC_NO_LOW_PWR=y`, `CONFIG_MMC_DW_K3=y`,
 `CONFIG_KK_KIRIN710_CPUFREQ=y`, `CONFIG_ARM_SP805_WATCHDOG=y`, `CONFIG_SERIAL_AMBA_PL011=y`.
 **`CONFIG_DRM is not set`** — panfrost/GPU и kirin710 DRM в этой конфигурации не компилируются
@@ -32,7 +34,7 @@
 Сборка (пример для 7.4; для 6.12.123 — те же команды с другими деревьями/каталогом):
 
 ```sh
-cd /home/uladzislau/p30lite
+cd <корень-p30lite>  # <mobile.oss>/devices/huawei/p30lite
 stage0/bin/cross-ns make -C stage0/src/linux-7.4 O=$PWD/stage0/build/linux-7.4 ARCH=arm64 -j12 Image
 stage0/bin/cross-ns make -C stage0/src/linux-7.4 O=$PWD/stage0/build/linux-7.4 ARCH=arm64 -j12 \
     hisilicon/kirin710-huawei-marie-birlesik.dtb
@@ -75,6 +77,15 @@ python3 stage0/p30ctl.py --image stage0/out/kk-7.4-kk-g2.img inspect
 - `cpufreq`: символ `cpufreq_generic_attr` в 7.4 удалён — строка `.attr` убрана из
   `kk_cpufreq_driver`; остальные конфликты (clocksource sp804, mfd, watchdog sp805, psci,
   dt_idle_states, dwc3, mmc core, Kconfig/Makefile) сведены вручную.
+
+## Проверка применимости (MacBook Air, 2026-12-28)
+
+Исходники уже присутствуют локально (`stage0/src/linux-6.12.123`, `stage0/src/linux-7.4`, gitignored); новых скачиваний не было. Reverse dry-run (`git apply --check -R`) подтвердил, что:
+
+- `patches/0001-arch-arm64-dts-kirin710-marie.patch` .. `0009-README-fork.patch` применены к `stage0/src/linux-6.12.123` (base upstream `v6.12.123`, `334ada6a3fc9`).
+- `patches-7.4/0001-kirin710-marie-on-linux-7.4.patch` применён к `stage0/src/linux-7.4` (base upstream `v7.4`, `8718f53d6fd4`).
+
+Серии не смешивать: 0001..0009 — для 6.12.123 (дельта 6.12.117→kirin710 fork), 7.4/0001 — отдельный порт на 7.4.
 
 ## Следующие шаги
 

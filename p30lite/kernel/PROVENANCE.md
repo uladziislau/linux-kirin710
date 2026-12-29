@@ -24,6 +24,15 @@ HEAD), рабочее дерево чистое, тегов `v6.12.*` в фор�
 (`https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.123.tar.xz` и
 `https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz`).
 
+## Проверка целостности/применимости (2026-12-28, MacBook Air, без загрузок)
+
+- SHA256 tarball'ов подтверждены локально: `linux-6.12.123.tar.xz` = `392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5`, `linux-7.4.tar.xz` = `59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6` (совпадает с таблицей выше).
+- Локальные исходники присутствуют в `stage0/src/linux-6.12.123` и `stage0/src/linux-7.4` (gitignored). Новые исходники не скачивались.
+- Починены битые git alternates в gitignored кэшах (старые Xeon-пути `/home/uladzislau/p30lite/...`): `stage0/src/linux-6.12.123/.git/objects/info/alternates` → `/Users/uladzislau/p30lite/stage0/src/linux-kirin710/.git/objects`, `stage0/src/linux-7.4/.git/objects/info/alternates` → `/Users/uladzislau/p30lite/stage0/src/linux-6.12.123/.git/objects`; оригиналы сохранены рядом как `*.bak-xeon-path`. `commit-graph` отсутствовал в обоих.
+- Dry-run применимости (reverse-apply к уже пропатченным деревьям): все 9 патчей `modules/kernel/patches/0001..0009` проходят `git apply --check -R` в `stage0/src/linux-6.12.123` (rc=0 на каждый). Патч `modules/kernel/patches-7.4/0001-kirin710-marie-on-linux-7.4.patch` проходит `git apply --check -R` в `stage0/src/linux-7.4` (rc=0).
+- Forward dry-run на чистых worktree базовых upstream-коммитов (после фикса alternates): `git worktree add --detach /tmp/p30l612-clean 334ada6a3fc92ac51444a592934f08291f4a045c` + `git apply --check` для всех 9 патчей 6.12 => rc=0 на каждый; `git worktree add --detach /tmp/p30l74-clean 8718f53d6fd4bc5f2e9aa127391c679aaf1dcf26` + `git apply --check` для патча 7.4 => rc=0. Временные worktree удалены.
+- Привязка к версиям: `patches/` (0001..0009) — дельта `v6.12.117 -> e45520c5` (if-kurt/linux-kirin710), применена поверх upstream `v6.12.123` в дереве `linux-6.12.123` (HEAD `181939b`, base `334ada6a3fc9`). `patches-7.4/0001` — порт той же дельты на upstream `v7.4` (HEAD `d61b1f13`, base `8718f53d6fd4`). Патчи не взаимозаменяемы между 6.12 и 7.4.
+
 Модифицированные производные файлы (патчи порта, DTS, драйверы) остаются под GPL-2.0; в заголовках
 исходников форка авторские уведомления сохранены. Сопутствующая документация проекта — отдельно,
 не является частью GPL-кода ядра.
